@@ -14,41 +14,12 @@
       ],
       "command": "npx.cmd"
     },
-    "fetch": {
-      "args": [
-        "mcp-server-fetch"
-      ],
-      "command": "uvx"
-    },
     "sequential-thinking": {
       "command": "npx.cmd",
       "args": [
         "-y",
         "@modelcontextprotocol/server-sequential-thinking"
       ]
-    },
-    "amap-maps": {
-      "command": "npx.cmd",
-      "args": [
-        "-y",
-        "@amap/amap-maps-mcp-server"
-      ],
-      "env": {
-      }
-    },
-    "12306-mcp": {
-      "args": [
-        "-y",
-        "12306-mcp"
-      ],
-      "command": "npx.cmd"
-    },
-    "mcp-server-chart": {
-      "args": [
-        "-y",
-        "@antv/mcp-server-chart"
-      ],
-      "command": "npx.cmd"
     },
     "playwright": {
       "command": "npx.cmd",
@@ -66,9 +37,18 @@
       "args": [
         "-y",
         "@modelcontextprotocol/server-filesystem",
-        "./temp"
+        "./.local/temp"
       ],
       "command": "npx.cmd"
+    },
+    "memory": {
+      "command": "cmd",
+      "args": [
+        "/c",
+        "npx",
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ]
     },
     "cn-weather-mcp": {
       "args": [
