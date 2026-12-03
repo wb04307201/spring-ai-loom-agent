@@ -451,6 +451,43 @@ class DefaultFileToolTest {
         assertTrue(result.contains("不存在"), result);
     }
 
+    /**
+     * S-01(Chrome 巡检 2026-12-03 发现):{@code getFileInfo} 对**二进制文件**(PNG/PDF/图片)
+     * 抛错,返回工具错误而非元数据。
+     *
+     * <p><b>机理</b>:行数统计用 {@code Files.lines(filePath, UTF_8)};该 API 的流操作在遇到
+     * 非 UTF-8 字节时抛的是 <b>{@link java.io.UncheckedIOException}</b>(包装
+     * {@code MalformedInputException}),**不是** {@code IOException} ⇒ 原来的
+     * {@code catch (IOException e) { // Ignore }} 捕不到 ⇒ 异常穿透出方法 ⇒
+     * Spring AI 包成 {@code ToolExecutionException} 返给 LLM。
+     *
+     * <p><b>期望</b>:二进制文件跳过行数统计,其余元数据(名称/类型/大小/时间)照常返回。
+     */
+    @Test
+    @DisplayName("getFileInfo 二进制文件跳过行数统计,元数据照常返回")
+    void getFileInfo_binaryFileSkipsLineCount() throws IOException {
+        // 最小合法 PNG(1x1 像素),字节序列含非法 UTF-8 组合
+        byte[] png = new byte[] {
+                (byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+                0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+                0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+                0x08, 0x06, 0x00, 0x00, 0x00, (byte) 0xFF, (byte) 0xFE,
+                0x00, 0x00, 0x00, 0x00, 0x49, 0x44, 0x41, 0x54,
+                0x78, (byte) 0xDA, 0x63, (byte) 0xFC, (byte) 0xFF, 0x1F, 0x00,
+                0x04, 0x00, 0x01, 0x00, 0x05, 0x18, (byte) 0xD8, 0x2D,
+                0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, (byte) 0xAE,
+                0x42, 0x60, (byte) 0x82 };
+        Files.write(tmpRoot.resolve("pixel.png"), png);
+
+        String result = tool.getFileInfo("pixel.png", ctx(username));
+
+        assertFalse(result.contains("ERROR"),
+                "二进制文件不应抛错,应返回元数据: " + result);
+        assertTrue(result.contains("名称"), "应包含名称: " + result);
+        assertTrue(result.contains("类型: 文件"), "应标记为文件: " + result);
+        assertTrue(result.contains("大小"), "应包含大小: " + result);
+    }
+
     // ==================== 媒体 ====================
 
     /**
