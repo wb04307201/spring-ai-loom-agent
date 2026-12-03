@@ -56,7 +56,6 @@ import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.SimpleLoggerAdvisor;
 import org.springframework.ai.chat.client.advisor.api.MemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
@@ -572,7 +571,7 @@ public class LoomAgentConfiguration {
          * 子任务每次都被 fail,history 永远为空。
          *
          * <p>2026-09-30 (Issue #1 修复): 改用 Spring AI 2.0 自带的
-         * {@link MessageChatMemoryAdvisor}(默认 order = HIGHEST_PRECEDENCE + 200,
+         * {@code MessageChatMemoryAdvisor}(默认 order = HIGHEST_PRECEDENCE + 200,
          * < ToolCallingAdvisor 默认的 +300)。Spring AI 2.0 的 auto-register 逻辑
          * 会判定"上游有 MemoryAdvisor" → hasDownstreamMemoryAdvisor=false →
          * ToolCallingAdvisor 的 conversationHistoryEnabled=true,多轮 tool_use
@@ -582,7 +581,7 @@ public class LoomAgentConfiguration {
          * 中间轮次的 user 问句和 assistant tool_use 被丢,LLM hallucinated。
          *
          * <p>2026-11-21 (spec D-1 agentic-loop-steering): 替换为 Loom 自有
-         * {@link LoomMemoryAdvisor} —— 上游 {@link MessageChatMemoryAdvisor} 是
+         * {@link LoomMemoryAdvisor} —— 上游 {@code MessageChatMemoryAdvisor} 是
          * <b>final</b>,无法子类化接管 ASSISTANT 写入时机;loop advisor(Task 6/7)
          * 需要逐外层迭代落 ASSISTANT 行,该 advisor 的 after() 检测到
          * {@code StreamRunContext.perIterationMode} 即跳过聚合单写。
