@@ -208,12 +208,18 @@ class HttpToolBrowserIT extends BrowserTestBase {
             "() => { const cards=[...document.querySelectorAll('.askuser-card')]"
                 + "   .filter(c=>!c.classList.contains('askuser-frozen'));"
                 + " for (const c of cards) {"
-                // 单选卡片:前端监听 change → 直接 submit(qid, ev)。
-                // 用 click() 对未 focus 的 radio 不保证触发 change,故显式置 checked + 派发。
                 + "   const opt=c.querySelector('.askuser-opt-input:not([data-custom-trigger])');"
                 + "   if (opt) {"
                 + "     opt.checked = true;"
+                // 单选卡片:前端挂 change → 直接 submit(qid, ev)。
+                // 用 click() 对未 focus 的 radio 不保证触发 change,故显式派发。
                 + "     opt.dispatchEvent(new Event('change', {bubbles:true}));"
+                // 多选卡片:前端**不挂** change 监听(app.js 只在 !ev.multiSelect 时挂),
+                // 必须显式点提交按钮 —— 否则卡片永远 pending,等待循环白转 180s(原缺陷复现)。
+                // 用 type 判别:多选的 input 是 checkbox,单选是 radio。
+                + "     if (opt.type === 'checkbox') {"
+                + "       const sb=c.querySelector('.askuser-submit'); if (sb) sb.click();"
+                + "     }"
                 + "     continue;"
                 + "   }"
                 // 退化:没有可选项(理论上不会发生)就点提交按钮
@@ -412,8 +418,58 @@ class HttpToolBrowserIT extends BrowserTestBase {
         }
     }
 
+    /**
+     * S-00 回归锁(多选分支):{@code multiSelect=true} 的卡片前端<b>不挂</b> change→submit 监听
+     * (app.js 只在 {@code !ev.multiSelect} 时挂),必须显式点 {@code .askuser-submit}。
+     * 只勾选不点提交 ⇒ 卡片永远 pending ⇒ 等待循环白转 180s ⇒ 原缺陷复现。
+     */
+    @Test
+    @DisplayName("S-00:multiSelect 卡片必须显式点提交(change 监听不存在)")
+    void answerPendingAskUserCardsSubmitsOnMultiSelect() {
+        try (BrowserContext admin = adminContext(); BrowserContext ctx = provision(admin)) {
+            Page page = newPage(ctx);
+            openChatReady(page);
+
+            List<String> answers = Collections.synchronizedList(new ArrayList<>());
+            page.route("**/spring/ai/loom/ask/*/answer", route -> {
+                answers.add(route.request().postData());
+                route.fulfill(new Route.FulfillOptions()
+                    .setStatus(200).setContentType("application/json; charset=UTF-8")
+                    .setBody("{\"ok\":true}"));
+            });
+
+            pushAskCard(page, "q-s00-multi", "要哪些章节?", true);
+
+            assertThat(pendingAskUserCount(page))
+                .as("前置:注入后应有 1 张 pending 多选卡片")
+                .isEqualTo(1);
+
+            int answered = answerPendingAskUserCards(page);
+
+            assertThat(answered).as("应处理 1 张卡片").isEqualTo(1);
+
+            page.waitForFunction(
+                "() => !document.querySelector('.askuser-card:not(.askuser-frozen)')", null,
+                new Page.WaitForFunctionOptions().setTimeout(10_000).setPollingInterval(100));
+
+            assertThat(answers)
+                .as("多选卡片必须真的提交(只勾选不点提交 ⇒ 0 请求 ⇒ 本断言红)")
+                .hasSize(1);
+            assertThat(answers.get(0))
+                .as("多选 payload 的 answer 是数组")
+                .contains("方案A");
+            assertThat(pendingAskUserCount(page))
+                .as("作答后卡片应落定")
+                .isZero();
+        }
+    }
+
     /** 注入一张 pending askUser 卡片 —— 与生产 onFrame 完全同一入口。 */
     private static void pushAskCard(Page page, String qid, String question) {
+        pushAskCard(page, qid, question, false);
+    }
+
+    private static void pushAskCard(Page page, String qid, String question, boolean multiSelect) {
         Map<String, Object> optionA = new LinkedHashMap<>();
         optionA.put("label", "方案A");
         optionA.put("description", null);
@@ -426,7 +482,7 @@ class HttpToolBrowserIT extends BrowserTestBase {
         ev.put("header", "方案选择");
         ev.put("background", "需要你拍板");
         ev.put("options", List.of(optionA, optionB));
-        ev.put("multiSelect", false);
+        ev.put("multiSelect", multiSelect);
         ev.put("allowCustomInput", true);
         ev.put("timeoutSeconds", 300);
         page.evaluate("(f) => window._loomAgent.askUserCards.render(f)", ev);
