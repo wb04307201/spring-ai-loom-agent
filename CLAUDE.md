@@ -66,6 +66,10 @@ mvn test -pl loom-http-mcp -Dtest='FileWatcherIT' -Dsurefire.failIfNoSpecifiedTe
 
 浏览器 IT 隔离约定：用户树目录用 `./target/e2e-files/users`（`users-base-path`）、数据库用 `./target/test-ds`（均相对 `spring-ai-loom-agent-test`，`mvn clean` 即清）；截图基线在 `src/test/resources/browser-baselines/`（同机更新约定——跨机器像素渲染差异由 `VisualBaselineBrowserIT` 的 0.5% diff 阈值吸收，超阈值需在本机 `-DupdateBaselines=true` 重建）。
 
+**⚠️ 活体实例运维纪律（2026-12-04 巡检踩坑入库）**：**不要用 H2 Shell（AUTO_SERVER）连正在运行的实例的库**。`org.h2.tools.Shell -url "jdbc:h2:file:...;AUTO_SERVER=TRUE"` 与应用并发访问同一 `db.mv.db` 会让 MVStore 的 FileChannel 视图不一致，应用侧持续抛 `UncategorizedSQLException`（典型形态 `MVStoreException: Reading from file ... failed at <offset> (length -1)` = 读到文件尾之外）。停止并发访问后库自愈。已排除：H2 版本格式不兼容、磁盘满、依赖升级引入。查库要么先停实例，要么走应用自己的 admin API。
+
+**`askUser` 卡片会让浏览器 IT 挂死**：`DefaultAskUserTool` 的语义是**阻塞等用户作答**（`askuser.timeoutSeconds` 默认 300）。任何"等流结束"的 IT 辅助方法若只 `waitForFunction(流结束)`，遇到模型调 `askUser`（universal 工具，对所有用户可见）就会挂到超时。`HttpToolBrowserIT.sendAndAwaitStream` 已改为循环 + `answerPendingAskUserCards` 代选第一项并提交（回归锁 `answerPendingAskUserCardsSubmitsFirstOption`，先红后绿 + 变异自证）。该用例的 prompt 刻意要求模型调用一个按 RBAC 不可用的工具 —— **不要为了消除 flaky 而改掉这个诱导**，它正是"零 http 工具调用"观察窗口的来源。
+
 **`*McpSchemaRequiredTest` 的防空转约定**：这些用例靠反射把 schema 的 `required` 字段映射回 Java 参数，**必须按位置对齐，不能按参数名** —— 本仓编译未开 `-parameters`（`javap` 确认签名里只有裸类型，无 `MethodParameters` 属性），反射拿到的是 `arg0/arg1/...`。早期版本用 `p.getName().equals(field)` 匹配，永远匹配不上 ⇒ 变异测试（把注解回退成 `@ToolParam`）时用例**假绿**。四个用例里的 `assertThat(annotated).isGreaterThan(0)` 是防空转哨兵：它断言反射至少看到一个 `@McpToolParam` 参数，为 0 即说明匹配逻辑坏了。改动这些用例后请用变异测试自证（把 `@McpToolParam` 批量换成 `@ToolParam`，期望变红）。
 
 ## M0/M1/M2 Market Upgrade (v1.2.0)
