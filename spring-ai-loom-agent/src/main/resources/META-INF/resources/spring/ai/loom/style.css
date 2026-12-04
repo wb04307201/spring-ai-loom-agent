@@ -4405,11 +4405,26 @@ textarea::placeholder {
 .subtask-detail-status.cancelled { color: #8c8c8c; }
 @keyframes spin { 100% { transform: rotate(360deg); } }
 
-/* #2: Back-to-bottom floating button */
+/* 消息区定位容器:回到底部按钮的锚点。高度由 flex:1 撑满,底边 = 滚动视口底边。 */
+.chat-content-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* #2: Back-to-bottom floating button
+ * 锚定在 .chat-content-wrap(position:relative)底边 = 滚动视口底边:
+ * 按钮恒浮在【消息区】右下角,会话状态条 / 输入区显隐或变高都不会压到它们。
+ * 历史缺陷:① 原为 .main-area 直接子元素而 .main-area 是 position:static → 实际锚定视口,
+ *          bottom:90px 落进 233px 高的输入区,压住 textarea 右端;
+ *          ② 曾改为锚定 .input-area 上沿(bottom:100%),但会话状态条正好夹在消息区与
+ *          输入区之间 → 状态条可见时按钮压住状态条右端。 */
 .back-to-bottom-btn {
   position: absolute;
-  right: 20px;
-  bottom: 90px;
+  right: 24px; /* = .chat-content 的 padding-x,与输入框右缘对齐 */
+  bottom: 16px;
   padding: 8px 14px;
   background: var(--primary-color, #4f46e5);
   color: white;
@@ -4424,6 +4439,14 @@ textarea::placeholder {
   z-index: 100;
 }
 .back-to-bottom-btn.visible { opacity: 1; pointer-events: auto; }
+
+/* 窄屏 padding-x 收到 16px,按钮右缘跟着收。
+ * 必须放在基础规则【之后】:同为单类选择器,源码顺序靠后者胜。 */
+@media (max-width: 768px) {
+  .back-to-bottom-btn {
+    right: 16px;
+  }
+}
 
 /* #3: askUser in same bubble — reduce gap */
 .askuser-bubble .askuser-slot { margin-bottom: 0; }
