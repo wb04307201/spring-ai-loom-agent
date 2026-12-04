@@ -30,11 +30,11 @@ spring:
       timeout: 600s
       chat:
         options:
-          model: MiniMax-M3.1-Flash
+          model: MiniMax-M4
           # ⚠️ OpenAI ChatCompletions 规范字段是 max_completion_tokens（Spring AI 键名
           # max-completion-tokens）；max_output_tokens 是 DashScope 原生/Anthropic 风格键,
           # OpenAiChatOptions 无此字段会被静默忽略 → 不生效。
-          max-completion-tokens: 131072
+          max-completion-tokens: 262144
           # OpenAI 标准：让最后一帧带 token 用量 → loom_chat_usage 落库（ChatUsageRecordingAdvisor）。
           # Spring AI 2.0.1 的 Options 无 stream-usage setter，必须用 stream-options.include-usage。
           stream-options:
@@ -71,6 +71,9 @@ spring:
       embedding: none
     mcp:
       client:
+        # 冷缓存时 npx 拉包可能超过 Spring AI 默认的 20s 初始化超时 → 启动直接失败
+        # (TimeoutException: Did not observe any item ... within 20000ms)。放宽到 60s。
+        request-timeout: 60s
         stdio:
           servers-configuration: classpath:mcp-servers.json
     loom:

@@ -10,8 +10,8 @@ spring:
       base-url: https://api.minimaxi.com/v1
       chat:
         options:
-          model: MiniMax-M3.1-Flash
-          max-completion-tokens: 131072
+          model: MiniMax-M4
+          max-completion-tokens: 262144
           # Spring AI 2.0.1 的 yml 绑定面没有 stream-usage setter（旧键被静默忽略），
           # 必须用 stream-options.include-usage 让末帧带 token 用量。
           stream-options:
