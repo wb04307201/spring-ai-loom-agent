@@ -132,7 +132,9 @@ class HistoryInterleaveTest {
         seedToolLog(conv, "tc-ask", "askUser", T0.plusSeconds(2));
         seedMemory(conv, "ASSISTANT", "迭代一", T0.plusSeconds(5), 2);
         seedMemory(conv, "USER", "插话纠偏", T0.plusSeconds(10), 3);
-        seedToolLog(conv, "tc-build", "mavenBuild", T0.plusSeconds(12));
+        // 通用工具已被 ToolCallHistory 过滤(主界面回放与实时一致,不注入);interleave 用例
+        // 只验归位顺序,故第二个工具用会被注入的子任务工具。
+        seedToolLog(conv, "tc-build", "startSubTask", T0.plusSeconds(12));
         seedMemory(conv, "ASSISTANT", "迭代二", T0.plusSeconds(15), 4);
 
         List<Map<String, Object>> body = getConversation(conv);
@@ -217,7 +219,7 @@ class HistoryInterleaveTest {
         String conv2 = newConv();
         seedMemory(conv2, "USER", "任务", T0, 1);
         seedMemory(conv2, "ASSISTANT", "完成", T0.plusSeconds(5), 2);
-        seedToolLog(conv2, "tc-late", "getSkill", T0.plusSeconds(8));
+        seedToolLog(conv2, "tc-late", "askUser", T0.plusSeconds(8));
 
         List<Map<String, Object>> body2 = getConversation(conv2);
         assertThat(body2).extracting(HistoryInterleaveTest::sig)
@@ -284,7 +286,7 @@ class HistoryInterleaveTest {
                 "INSERT INTO loom_chat_reasoning (conversation_id, seq, reasoning_text, created_at, updated_at) "
                         + "VALUES (?, ?, ?, ?, ?)",
                 conv, 1, "深思熟虑", Timestamp.from(reasoningTs), Timestamp.from(reasoningTs));
-        seedToolLog(conv, "tc-think", "getSkill", T0.plusSeconds(5));
+        seedToolLog(conv, "tc-think", "askUser", T0.plusSeconds(5));
 
         List<Map<String, Object>> body = getConversation(conv);
         assertThat(body).extracting(HistoryInterleaveTest::sig)

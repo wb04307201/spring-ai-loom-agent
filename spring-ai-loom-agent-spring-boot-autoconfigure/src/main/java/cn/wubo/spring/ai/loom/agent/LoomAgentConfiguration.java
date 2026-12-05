@@ -2801,10 +2801,18 @@ public class LoomAgentConfiguration {
                 // 再与 TOOL_CALL 条目按 Instant 时间轴稳定归并(同刻消息在前 = 无工具/
                 // 单迭代会话输出顺序与改造前逐条一致 A1;ts 取不到落末尾=旧行为),
                 // renderMessages 顺序遍历即把每个工具挂进正确气泡(Task 14 前端对接)。
+                // 主界面回放只注入 askUser 与子任务工具(通用工具实时不显示,回放保持一致)。
+                var toolEntries = cn.wubo.spring.ai.loom.agent.chat.ToolCallHistory.inject(
+                        conversationId, toolCallLogRepository);
+                // 子任务 chip 数据:本会话的子任务记录挂到 startSubTask(s) 条目的 subTasks 字段。
+                // 仓储 bean 缺席(消费方未装配)→ 跳过,前端回退旧行为(从 result 前缀推断)。
+                var subTaskHistoryRepo = loomSubTaskHistoryRepository.getIfAvailable();
+                if (subTaskHistoryRepo != null) {
+                    cn.wubo.spring.ai.loom.agent.chat.SubTaskHistory.attach(toolEntries,
+                            subTaskHistoryRepo.findByUsernameAndConversation(username, conversationId, 0));
+                }
                 return ServerResponse.ok().body(cn.wubo.spring.ai.loom.agent.chat.ChatHistoryAssembler.assemble(
-                        jdbcTemplate, conversationId, withThinking,
-                        cn.wubo.spring.ai.loom.agent.chat.ToolCallHistory.inject(
-                                conversationId, toolCallLogRepository)));
+                        jdbcTemplate, conversationId, withThinking, toolEntries));
             });
             builder.DELETE("spring/ai/loom/conversation/{conversationId}", request -> {
                 String conversationId = request.pathVariable("conversationId");

@@ -1529,13 +1529,29 @@ const ui = {
       bubbleUsed = false;
     };
 
-    // 工具恒挂进所属气泡内(正文之后、操作栏之前)—— 与实时渲染一致,绝不新建独立气泡。
+    // 工具恒挂进所属气泡内 —— 落位与实时同构,绝不新建独立气泡:
+    //  · askUser → .askuser-slot(在正文之前,实时 askUserCards.render 同位置)
+    //  · 子任务 chip → 气泡末尾(实时 subTaskChips.renderStart 是 bubble.appendChild)
+    //  · 其余(未知 kind 的兜底,当前无产出)→ 正文之后、操作栏之前
     const flushTools = () => {
       if (!toolBuffer.length) return;
       if (!bubble) openScaffold(); // 退化形态(工具先于一切消息):为工具开一个 AI 气泡,绝不悬浮 mainContent
       const actions = bubble.querySelector(".bubble-actions");
       for (const node of toolBuffer) {
-        bubble.insertBefore(node, actions);
+        const kind = node.dataset.tcKind || "generic";
+        if (kind === "askuser") {
+          let slot = bubble.querySelector(".askuser-slot");
+          if (!slot) {
+            slot = document.createElement("div");
+            slot.className = "askuser-slot";
+            bubble.insertBefore(slot, bubble.querySelector(".bot-content"));
+          }
+          slot.appendChild(node);
+        } else if (kind === "subtask") {
+          bubble.appendChild(node);
+        } else {
+          bubble.insertBefore(node, actions);
+        }
         if (window.ToolCallRenderer) window.ToolCallRenderer.bindInteractions(node);
       }
       toolBuffer.length = 0;
@@ -1601,14 +1617,26 @@ const ui = {
         bubbleUsed = true;
         flushTools(); // 本迭代缓冲的工具落在本分段正文之后(服务端序:工具先于本轮文本行)
       } else if (role === "TOOL_CALL") {
-        // 工具调用条目(后端从 loom_tool_call_log 注入,已按 createdAt interleave)。
+        // 工具调用条目(后端从 loom_tool_call_log 注入,已按 createdAt interleave;
+        // 只含 askUser 与子任务工具 —— 通用工具实时不显示,回放也不注入)。
         // 不立即挂载:此刻还无法区分"本轮工具"(后面紧跟其 ASSISTANT 行)与"上一轮尾工具"
         // (旧形态 ts 最晚)。缓冲,由 flushTools 在分段/轮次收口处挂进所属气泡。
+        //
+        // allowGeneric:false —— 渲染层再兜一层:通用工具条目、以及没有子任务记录的
+        // startSubTask(s) 条目(工具在参数校验阶段就返回,实时没有任何 chip)一律不渲染。
         if (window.ToolCallRenderer) {
-          const node = document.createElement("div");
-          node.className = "tool-call-inline";
-          node.innerHTML = window.ToolCallRenderer.render(msg);
-          toolBuffer.push(node);
+          const html = window.ToolCallRenderer.render(msg, null, null, { allowGeneric: false });
+          if (html) {
+            const kind = window.ToolCallRenderer.kindOf(msg);
+            // askUser / 子任务:渲染器产出的根节点本身就是要挂的节点(.askuser-wrap /
+            // .subtask-chip-wrapper),不额外包 .tool-call-inline(实时没有这层)。
+            const tpl = document.createElement("template");
+            tpl.innerHTML = html.trim();
+            for (const node of tpl.content.children) {
+              node.dataset.tcKind = kind;
+              toolBuffer.push(node);
+            }
+          }
         }
       }
     }

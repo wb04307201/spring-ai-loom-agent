@@ -53,11 +53,15 @@ class ToolCallRendererContractTest {
                 .as("startSubTask 必须分派到 chip 渲染器")
                 .contains("return renderSubtaskChip(entry, subtaskEvent);");
         assertThat(src)
-                .as("其余工具必须分派到折叠行渲染器")
-                .contains("return renderGenericToolCall(entry);");
+                .as("其余工具必须分派到折叠行渲染器（admin 流水页默认 allowGeneric）")
+                .contains("return allowGeneric ? renderGenericToolCall(entry) : \"\";");
         assertThat(src)
                 .as("分派逻辑必须同时认 startSubTask 与 start_sub_task 两种写法")
                 .contains("name === \"startSubTask\" || name === \"start_sub_task\"");
+        assertThat(source("/META-INF/resources/spring/ai/loom/app.js"))
+                .as("主聊天界面回放必须以 allowGeneric:false 调用渲染器 —— 通用工具条目与无记录的"
+                        + "子任务条目一律不渲染（实时同样没有），admin 流水页不传该参数")
+                .contains("render(msg, null, null, { allowGeneric: false })");
     }
 
     @Test

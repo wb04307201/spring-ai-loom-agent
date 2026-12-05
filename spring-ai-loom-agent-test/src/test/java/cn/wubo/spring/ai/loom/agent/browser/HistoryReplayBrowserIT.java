@@ -13,6 +13,7 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 
@@ -98,8 +99,23 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
 
     private void seedTool(String conv, String callId, String name,
                           String argsJson, String result, Instant createdAt) {
+        seedTool(conv, callId, name, argsJson, result, createdAt, 1500L);
+    }
+
+    private void seedTool(String conv, String callId, String name,
+                          String argsJson, String result, Instant createdAt, long durationMs) {
         toolCallLogRepository.save(new ToolCallLog(null, conv, ADMIN_USER, callId, name,
-                argsJson, result, false, 1500L, createdAt));
+                argsJson, result, false, durationMs, createdAt));
+    }
+
+    /** 子任务历史行(loom_subtask_history)—— 回放 chip 的数据源;时间相对 T0 的毫秒偏移。 */
+    private void seedSubtask(String conv, String subId, String prompt, String status,
+                             long startedOffsetMs, long finishedOffsetMs, String error, String result) {
+        jdbcTemplate.update(
+                "INSERT INTO loom_subtask_history (subtask_id, username, conversation_id, prompt, status,"
+                        + " started_at, finished_at, error_message, result_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                subId, ADMIN_USER, conv, prompt, status,
+                T0.toEpochMilli() + startedOffsetMs, T0.toEpochMilli() + finishedOffsetMs, error, result);
     }
 
     /** reasoning 行 created_at 贴近其 ASSISTANT 行(±10s 就近配对,Task 4/6)。 */
@@ -227,7 +243,7 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
     // ==================== ② TOOL_CALL 归位(R25 合并门禁) ====================
 
     @Test
-    @DisplayName("② R25 硬验收:迭代1 askUser 只在气泡1、mavenBuild 只在气泡2,mainContent 顶部零悬浮")
+    @DisplayName("② 迭代1 askUser 卡片只在气泡1;通用工具行彻底去掉,mainContent 顶部零悬浮")
     void tool_call_in_correct_bubble_after_replay() {
         try (BrowserContext ctx = adminContext()) {
             Page page = openChatReady(ctx);
@@ -246,11 +262,10 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                     .as("迭代1 的 askUser 卡片回放在迭代1 的气泡内,非末尾气泡(#3 回归)")
                     .isTrue();
 
-            Boolean buildInSecond = (Boolean) page.evaluate(
-                    "() => { const ais=[...document.querySelectorAll('#mainContent .chat-item-left')];"
-                            + " const row=document.querySelector('.tool-call-row[data-tool-call-id=\"tc-build\"]');"
-                            + " return !!row && ais[1].contains(row) && !ais[0].contains(row); }");
-            assertThat(buildInSecond).as("迭代2 的 mavenBuild 工具行只挂进气泡2").isTrue();
+            // 回放与实时一致:实时对话不显示通用工具调用,回放也彻底去掉(mavenBuild 不再出现)。
+            assertThat(page.locator("#mainContent .tool-call-row").count())
+                    .as("通用工具调用在主界面回放中彻底去掉(实时也不显示);完整审计在 admin 流水页")
+                    .isZero();
 
             // R30 侧证:历史 askUser 条目经 tool-call-renderer 渲染为只读冻结卡片
             Boolean cardReadOnly = (Boolean) page.evaluate(
@@ -261,13 +276,13 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                             + " && !card.querySelector('.ask-chat-btn'); }");
             assertThat(cardReadOnly).as("历史 askUser → 只读冻结卡片(已答 ✓,无交互按钮)").isTrue();
 
-            // 工具内联挂在气泡内部、非独立 chat-item(既有契约延续)
+            // 卡片挂在气泡内部的 .askuser-slot(与实时同构),非独立 chat-item
             Boolean inlineInsideBubble = (Boolean) page.evaluate(
                     "() => { const el=document.querySelector('[data-tool-call-id=\"tc-ask1\"]');"
-                            + " const node=el.closest('.tool-call-inline');"
+                            + " const node=el.closest('.askuser-slot');"
                             + " return !!node && !!node.closest('.chat-item-left .bubble')"
                             + " && !document.querySelector('.tool-call-item'); }");
-            assertThat(inlineInsideBubble).as("工具卡片内联挂在 AI 气泡内部").isTrue();
+            assertThat(inlineInsideBubble).as("askUser 卡片挂在 AI 气泡内部的 .askuser-slot").isTrue();
 
             assertThat(page.locator("#mainContent > .tool-call-inline").count())
                     .as("R25 合并门禁:回放后 mainContent 顶部不允许有任何悬浮工具条").isZero();
@@ -320,8 +335,7 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
             assertThat(page.locator("#mainContent .iteration-divider").count())
                     .as("分隔线不进历史(spec §5.6)").isZero();
 
-            // 工具归位到所属迭代:气泡直接子序 = 思考1 → 回答1 → 工具1 → 思考2 → 回答2 → 工具2
-            // (工具挂在其迭代正文之后、操作栏之前 —— 与 live 时间轴「先干活后出文,气泡内按序落底」一致)
+            // 气泡直接子序 = 思考1 → 回答1 → 思考2 → 回答2(通用工具 readTextFile/searchFiles 已彻底去掉)
             @SuppressWarnings("unchecked")
             List<String> order = (List<String>) (List<?>) page.evaluate(
                     "() => { const bubble=document.querySelector('#mainContent .chat-item-left .bubble');"
@@ -334,7 +348,7 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                             + " if (c.classList.contains('thinking-container')) return 'T';"
                             + " return 'A:'+c.innerText.trim(); }); }");
             assertThat(order).as("气泡内直接子元素时间轴序")
-                    .containsExactly("T", "A:第一段回答", "C:tc-i1", "T", "A:第二段回答", "C:tc-i2");
+                    .containsExactly("T", "A:第一段回答", "T", "A:第二段回答");
 
             assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
         }
@@ -407,11 +421,10 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                     "() => { const b=document.querySelector('#mainContent .chat-item-left .bubble');"
                             + " const kids=[...b.children];"
                             + " const contentIdx=kids.findIndex(c => c.classList.contains('bot-content'));"
-                            + " const toolIdx=kids.findIndex(c => c.classList.contains('tool-call-inline'));"
                             + " const actIdx=kids.findIndex(c => c.classList.contains('bubble-actions'));"
                             + " const tc=b.querySelector('.thinking-container');"
-                            + " return contentIdx >= 0 && toolIdx > contentIdx && toolIdx < actIdx"
-                            + " && kids.filter(c=>c.classList.contains('tool-call-inline')).length === 1"
+                            + " return contentIdx >= 0 && actIdx > contentIdx"
+                            + " && kids.filter(c=>c.classList.contains('tool-call-inline')).length === 0"
                             + " && b.querySelectorAll('.iteration-segment').length === 0"
                             + " && b.querySelectorAll('.iteration-divider').length === 0"
                             + " && b.querySelectorAll('.thinking-container').length === 1"
@@ -421,7 +434,7 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                             + " && b.querySelector('.bubble-actions').style.display !== 'none'"
                             + " && b.querySelector('.bot-content').innerText.includes('旧形态的回答'); }");
             assertThat(unchangedShape)
-                    .as("工具挂气泡尾(正文之后、操作栏之前)、思考容器唯一、无分段、复制载荷逐字节一致")
+                    .as("通用工具已去掉(无 tool-call-inline)、思考容器唯一、无分段、复制载荷逐字节一致")
                     .isTrue();
 
             // 多轮旧会话:两轮各自 用户+AI 气泡(与改造前分组一致)
@@ -448,13 +461,15 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
             assertThat(noEmptyBubble).as("未回答轮次:只有用户气泡,无空 AI 脚手架气泡(与改造前一致)")
                     .isTrue();
 
-            // 纯工具无文本(异常降级形态:工具先于一切消息)→ 也必须落进气泡,绝不悬浮 mainContent
+            // 纯工具无文本(异常降级形态:只有通用工具、没有消息)→ 工具彻底去掉后回放为空
             String conv4 = newConv();
             seedTool(conv4, "tc-orphan", "searchFiles", "{\"glob\":\"*.md\"}", "hit", T0);
-            replay(page, conv4, "🔧");
-            assertThat(page.locator("#mainContent > .tool-call-inline").count())
-                    .as("无消息只有工具的形态:工具气泡化,不悬浮").isZero();
-            assertThat(page.locator("#mainContent .chat-item-left").count()).isEqualTo(1);
+            page.evaluate("(id) => window._loomAgent.conversation.switchTo(id)", conv4);
+            page.waitForFunction(
+                    "(a) => window._loomAgent.state.conversationId === a[0]", List.of(conv4), WF_10S);
+            page.waitForTimeout(500);
+            assertThat(page.locator("#mainContent .chat-item").count())
+                    .as("只有通用工具、无消息的会话:回放为空(工具彻底去掉)").isZero();
 
             assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
         }
@@ -498,6 +513,279 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                     .isTrue();
             assertThat(((Number) page.evaluate("() => window._loomAgent.askUserCards.pendingCount()")).intValue())
                     .as("冻结后无 pending").isZero();
+
+            assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
+        }
+    }
+
+    // ==================== ⑦ askUser 回放 = 实时冻结态 ====================
+
+    @Test
+    @DisplayName("⑦ askUser 回放与实时冻结态同构:摘要行可见、卡片折叠可展开、多选选中项勾选")
+    void askuser_replay_matches_live_frozen_card() {
+        try (BrowserContext ctx = adminContext()) {
+            Page page = openChatReady(ctx);
+            String conv = newConv();
+            seedMemory(conv, "USER", "午餐吃什么", T0, 1);
+            seedTool(conv, "tc-multi", "askUser",
+                    "{\"question\":\"午餐吃面条还是米饭？\",\"header\":\"午餐选择\",\"background\":\"先确认范围\","
+                            + "\"optionsJson\":\"[{\\\"label\\\":\\\"面条\\\"},{\\\"label\\\":\\\"米饭\\\"},{\\\"label\\\":\\\"饺子\\\"}]\","
+                            + "\"multiSelect\":true,\"allowCustomInput\":true}",
+                    "[用户已回答] 面条; 米饭", T0.plusSeconds(2));
+            seedMemory(conv, "ASSISTANT", "好的，面条加米饭", T0.plusSeconds(5), 2);
+            replay(page, conv, "好的，面条加米饭");
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> shape = (Map<String, Object>) page.evaluate(
+                    "() => { const bubble=document.querySelector('#mainContent .chat-item-left .bubble');"
+                            + " const wrap=bubble.querySelector('.askuser-wrap');"
+                            + " if (!wrap) return null;"
+                            + " const summary=wrap.querySelector('.askuser-summary');"
+                            + " const card=wrap.querySelector('.askuser-card');"
+                            + " const kids=[...bubble.children];"
+                            + " return {"
+                            + "   summaryDisplay:getComputedStyle(summary).display,"
+                            + "   summaryText:summary.querySelector('.askuser-summary-text').textContent,"
+                            + "   summaryOk:summary.classList.contains('askuser-summary-ok'),"
+                            + "   arrow:summary.querySelector('.askuser-summary-arrow').textContent,"
+                            + "   cardDisplay:getComputedStyle(card).display,"
+                            + "   frozen:card.classList.contains('askuser-frozen'),"
+                            + "   chip:(card.querySelector('.askuser-header-chip')||{}).textContent||null,"
+                            + "   state:(card.querySelector('.askuser-state')||{}).textContent||null,"
+                            + "   stateOk:!!card.querySelector('.askuser-state-ok'),"
+                            + "   question:card.querySelector('.askuser-question').textContent,"
+                            + "   checked:[...card.querySelectorAll('.askuser-opt-input')].map(i=>i.checked),"
+                            + "   disabled:[...card.querySelectorAll('.askuser-opt-input')].map(i=>i.disabled),"
+                            + "   chosen:[...card.querySelectorAll('.askuser-opt-chosen .askuser-opt-label')].map(l=>l.textContent),"
+                            + "   hasChatBtn:!!card.querySelector('.ask-chat-btn'),"
+                            + "   hasSubmit:!!card.querySelector('.askuser-submit'),"
+                            + "   beforeContent:kids.findIndex(c=>c.classList.contains('askuser-slot'))"
+                            + "     < kids.findIndex(c=>c.classList.contains('bot-content'))"
+                            + " }; }");
+            assertThat(shape).as("回放必须渲染 .askuser-wrap(实时同构)").isNotNull();
+
+            assertThat(shape.get("summaryDisplay")).as("摘要行可见(实时冻结态)").isEqualTo("flex");
+            assertThat(shape.get("summaryText"))
+                    .as("摘要文本与实时逐字同构:✓ 问题 → 答案(多选用顿号分隔)")
+                    .isEqualTo("✓ 午餐吃面条还是米饭？ → 面条、米饭");
+            assertThat(shape.get("summaryOk")).isEqualTo(true);
+            assertThat(shape.get("arrow")).isEqualTo("▸");
+            assertThat(shape.get("cardDisplay")).as("卡片默认折叠").isEqualTo("none");
+            assertThat(shape.get("frozen")).isEqualTo(true);
+            assertThat(shape.get("chip")).as("卡片头用实时同款 header chip").isEqualTo("午餐选择");
+            assertThat(shape.get("state")).isEqualTo("已答 ✓");
+            assertThat(shape.get("stateOk")).isEqualTo(true);
+            assertThat(shape.get("question")).isEqualTo("午餐吃面条还是米饭？");
+            assertThat(shape.get("checked"))
+                    .as("多选:面条/米饭 勾选,饺子与「其他」触发器不勾")
+                    .isEqualTo(List.of(true, true, false, false));
+            assertThat(shape.get("disabled"))
+                    .as("历史只读:全部 disabled").isEqualTo(List.of(true, true, true, true));
+            assertThat(shape.get("chosen"))
+                    .as("多选选中项必须高亮(旧实现拿整串答案比单个 label,永远匹配不上)")
+                    .isEqualTo(List.of("面条", "米饭"));
+            assertThat(shape.get("hasChatBtn")).as("历史只读:无「聊聊这个」").isEqualTo(false);
+            assertThat(shape.get("hasSubmit")).as("历史只读:无提交按钮").isEqualTo(false);
+            assertThat(shape.get("beforeContent"))
+                    .as("卡片槽在正文之前(与实时 .askuser-slot 位置一致)").isEqualTo(true);
+
+            // 点击摘要行 → 展开完整卡片;再点 → 收起
+            page.click("#mainContent .askuser-summary");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> opened = (Map<String, Object>) page.evaluate(
+                    "() => { const wrap=document.querySelector('#mainContent .askuser-wrap');"
+                            + " return { cardDisplay:getComputedStyle(wrap.querySelector('.askuser-card')).display,"
+                            + "   arrow:wrap.querySelector('.askuser-summary-arrow').textContent }; }");
+            assertThat(opened.get("cardDisplay")).as("点击摘要展开卡片").isEqualTo("block");
+            assertThat(opened.get("arrow")).isEqualTo("▾");
+            page.click("#mainContent .askuser-summary");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> closed = (Map<String, Object>) page.evaluate(
+                    "() => { const wrap=document.querySelector('#mainContent .askuser-wrap');"
+                            + " return { cardDisplay:getComputedStyle(wrap.querySelector('.askuser-card')).display,"
+                            + "   arrow:wrap.querySelector('.askuser-summary-arrow').textContent }; }");
+            assertThat(closed.get("cardDisplay")).as("再点收起").isEqualTo("none");
+            assertThat(closed.get("arrow")).isEqualTo("▸");
+
+            assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
+        }
+    }
+
+    // ==================== ⑧ 并行子任务回放 = 实时 chip ====================
+
+    @Test
+    @DisplayName("⑧ 并行 startSubTasks 回放 = 实时 chip:每个子任务一个 chip(状态/耗时/结果),可展开详情")
+    void subtask_chips_after_replay_match_live() {
+        try (BrowserContext ctx = adminContext()) {
+            Page page = openChatReady(ctx);
+            String conv = newConv();
+            seedMemory(conv, "USER", "并行评审", T0, 1);
+            // 工具窗口 = [T0, T0+470s](createdAt - durationMs → createdAt),三条子任务记录都在窗口内
+            seedTool(conv, "tc-batch", "startSubTasks",
+                    "{\"dimensions\":[\"维度一：技术\",\"维度二：成本\",\"维度三：风险\"],\"systemContext\":\"共享上下文\"}",
+                    "[共享上下文提示] 共享上下文\n\n=== 维度 1 / 3 ===\n...", T0.plusSeconds(470), 470_000L);
+            // subtask_id 是主键,跨次运行会撞库(测试库 ./target/test-ds 不清)→ 随机 8 位前缀
+            String pa = java.util.UUID.randomUUID().toString().substring(0, 8);
+            String pb = java.util.UUID.randomUUID().toString().substring(0, 8);
+            String pc = java.util.UUID.randomUUID().toString().substring(0, 8);
+            seedSubtask(conv, pa + "-1111-2222-3333-444444444444", "维度一：技术",
+                    "COMPLETED", 0L, 72_000L, null, "技术结论");
+            seedSubtask(conv, pb + "-1111-2222-3333-444444444444", "维度二：成本",
+                    "FAILED", 1_000L, 300_000L, "成本超预算", null);
+            seedSubtask(conv, pc + "-1111-2222-3333-444444444444", "维度三：风险",
+                    "COMPLETED", 2_000L, 106_000L, null, "风险可控");
+            seedMemory(conv, "ASSISTANT", "汇总报告", T0.plusSeconds(480), 2);
+            replay(page, conv, "汇总报告");
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> r = (Map<String, Object>) page.evaluate(
+                    "() => { const bubble=document.querySelector('#mainContent .chat-item-left .bubble');"
+                            + " const kids=[...bubble.children];"
+                            + " const chips=[...bubble.querySelectorAll('.subtask-chip-wrapper')].map(w=>{"
+                            + "   const chip=w.querySelector('.subtask-chip');"
+                            + "   const detail=w.querySelector('.subtask-detail');"
+                            + "   return { cls:chip.className,"
+                            + "     spinner:chip.querySelector('.subtask-chip-spinner').textContent,"
+                            + "     id:chip.querySelector('.subtask-chip-id').textContent,"
+                            + "     elapsed:chip.querySelector('.subtask-chip-elapsed').textContent,"
+                            + "     prompt:chip.querySelector('.subtask-chip-prompt').textContent,"
+                            + "     expand:chip.querySelector('.subtask-chip-expand').textContent,"
+                            + "     expanded:w.classList.contains('expanded'),"
+                            + "     detailDisplay:getComputedStyle(detail).display,"
+                            + "     detailId:detail.querySelector('code').textContent,"
+                            + "     detailPrompt:detail.querySelector('.subtask-detail-prompt').textContent,"
+                            + "     status:detail.querySelector('.subtask-detail-state').textContent,"
+                            + "     statusCls:detail.querySelector('.subtask-detail-state').className,"
+                            + "     errorRowDisplay:getComputedStyle(detail.querySelector('.subtask-detail-error-row')).display,"
+                            + "     error:detail.querySelector('.subtask-detail-error').textContent }; });"
+                            + " return { count:chips.length, chips:chips,"
+                            + "   liveAttr:bubble.querySelectorAll('.subtask-chip[data-sub-task-id]').length,"
+                            + "   legacyAttr:bubble.querySelectorAll('.subtask-chip[data-subtask-id]').length,"
+                            + "   rows:bubble.querySelectorAll('.tool-call-row').length,"
+                            + "   afterActions:kids.findIndex(c=>c.classList.contains('subtask-chip-wrapper'))"
+                            + "     > kids.findIndex(c=>c.classList.contains('bubble-actions')) }; }");
+
+            assertThat(r.get("count")).as("三个子任务 → 三个 chip(旧实现只认单数工具名,复数落成一行)").isEqualTo(3);
+            assertThat(r.get("liveAttr"))
+                    .as("chip 必须带实时同款属性 data-sub-task-id(实时 chip.dataset.subTaskId),否则按属性找 chip 的代码/测试会漏掉回放")
+                    .isEqualTo(3);
+            assertThat(r.get("legacyAttr")).as("回放不得再产出 data-subtask-id 形态").isEqualTo(0);
+            assertThat(r.get("rows")).as("不再退化成通用工具行").isEqualTo(0);
+            assertThat(r.get("afterActions")).as("chip 在气泡末尾(与实时 append 位置一致)").isEqualTo(true);
+
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> chips = (List<Map<String, Object>>) r.get("chips");
+            Map<String, Object> c0 = chips.get(0);
+            assertThat((String) c0.get("cls")).as("完成态 + 实时结束后 30s 的淡出类")
+                    .contains("subtask-chip-completed").contains("subtask-chip-fading")
+                    .doesNotContain("subtask-chip-running");
+            assertThat(c0.get("spinner")).isEqualTo("✓");
+            assertThat(c0.get("id")).isEqualTo(pa);
+            assertThat(c0.get("elapsed")).isEqualTo("1m 12s");
+            assertThat(c0.get("prompt")).isEqualTo("维度一：技术");
+            assertThat(c0.get("expand")).isEqualTo("详情");
+            assertThat(c0.get("expanded")).isEqualTo(false);
+            assertThat(c0.get("detailDisplay")).isEqualTo("none");
+            assertThat(c0.get("detailId")).isEqualTo(pa + "-1111-2222-3333-444444444444");
+            assertThat(c0.get("detailPrompt")).isEqualTo("维度一：技术");
+            assertThat(c0.get("status")).isEqualTo("已完成");
+            assertThat((String) c0.get("statusCls")).contains("completed");
+            assertThat(c0.get("errorRowDisplay")).isEqualTo("none");
+
+            Map<String, Object> c1 = chips.get(1);
+            assertThat((String) c1.get("cls")).contains("subtask-chip-failed");
+            assertThat(c1.get("spinner")).isEqualTo("✗");
+            assertThat(c1.get("id")).isEqualTo(pb);
+            assertThat(c1.get("elapsed")).isEqualTo("4m 59s");
+            assertThat(c1.get("expanded")).as("失败自动展开详情(实时 renderEnd 同行为)").isEqualTo(true);
+            assertThat(c1.get("detailDisplay")).isEqualTo("block");
+            assertThat(c1.get("status")).isEqualTo("失败");
+            assertThat((String) c1.get("statusCls")).contains("failed");
+            assertThat(c1.get("errorRowDisplay")).isEqualTo("block");
+            assertThat(c1.get("error")).isEqualTo("成本超预算");
+
+            Map<String, Object> c2 = chips.get(2);
+            assertThat((String) c2.get("cls")).contains("subtask-chip-completed");
+            assertThat(c2.get("id")).isEqualTo(pc);
+            assertThat(c2.get("elapsed")).isEqualTo("1m 44s");
+
+            // 点击 chip → 展开详情(失败 chip 已自动展开,点第一个完成态的)
+            page.locator("#mainContent .subtask-chip-wrapper").first().locator(".subtask-chip").click();
+            @SuppressWarnings("unchecked")
+            Map<String, Object> toggled = (Map<String, Object>) page.evaluate(
+                    "() => { const w=document.querySelector('#mainContent .subtask-chip-wrapper');"
+                            + " return { expanded:w.classList.contains('expanded'),"
+                            + "   detailDisplay:getComputedStyle(w.querySelector('.subtask-detail')).display,"
+                            + "   expand:w.querySelector('.subtask-chip-expand').textContent }; }");
+            assertThat(toggled.get("expanded")).isEqualTo(true);
+            assertThat(toggled.get("detailDisplay")).isEqualTo("block");
+            assertThat(toggled.get("expand")).isEqualTo("▾");
+
+            assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
+        }
+    }
+
+    // ==================== ⑨ 主界面回放兜底：通用工具 / 无记录子任务一律不渲染 ====================
+
+    @Test
+    @DisplayName("⑨ 主界面兜底：通用工具条目与无子任务记录的 startSubTask(s) 条目一律不渲染(实时同样无卡片)")
+    void generic_and_recordless_subtask_entries_render_nothing() {
+        try (BrowserContext ctx = adminContext()) {
+            Page page = openChatReady(ctx);
+            newConversation(page);
+            String conv = (String) page.evaluate("() => window._loomAgent.state.conversationId");
+            assertThat(conv).isNotBlank();
+
+            // 历史 GET mock（条目形状 = ToolCallHistory.inject + SubTaskHistory.attach 的产出）。
+            //  · mavenBuild：服务端已过滤，前端再兜一层（防旧服务端 / 自定义 IChat 注入通用工具）。
+            //  · startSubTasks / startSubTask 且 subTasks 为空：工具在参数校验阶段就返回
+            //    （DefaultSubTaskTool 不建子任务记录、不发 SSE 事件）→ 实时没有任何 chip，
+            //    回放也不得凭 result 文本造出 chip 或通用折叠行。
+            String history = "[\n"
+                    + " {\"messageType\":\"USER\",\"text\":\"跑一下构建\"},\n"
+                    + " {\"messageType\":\"TOOL_CALL\",\"toolName\":\"mavenBuild\",\"toolCallId\":\"tc-generic\","
+                    + "  \"isError\":false,\"durationMs\":1500,\"truncated\":false,"
+                    + "  \"arguments\":{\"goals\":\"package\"},\"result\":\"BUILD SUCCESS\"},\n"
+                    + " {\"messageType\":\"TOOL_CALL\",\"toolName\":\"startSubTasks\",\"toolCallId\":\"tc-batch-empty\","
+                    + "  \"isError\":false,\"durationMs\":3,\"truncated\":false,"
+                    + "  \"arguments\":{\"dimensions\":[]},\"subTasks\":[],"
+                    + "  \"result\":\"[子任务失败] dimensions 不能为空\"},\n"
+                    + " {\"messageType\":\"TOOL_CALL\",\"toolName\":\"startSubTask\",\"toolCallId\":\"tc-single-empty\","
+                    + "  \"isError\":false,\"durationMs\":2,\"truncated\":false,"
+                    + "  \"arguments\":{\"prompt\":\"\"},\"subTasks\":[],"
+                    + "  \"result\":\"[子任务失败] prompt 不能为空\"},\n"
+                    + " {\"messageType\":\"ASSISTANT\",\"text\":\"构建已完成\"}\n"
+                    + "]";
+            page.route(baseUrl + "/spring/ai/loom/conversation/" + conv, route ->
+                    route.fulfill(new Route.FulfillOptions()
+                            .setStatus(200).setContentType("application/json; charset=UTF-8")
+                            .setBody(history)));
+
+            page.evaluate("(id) => window._loomAgent.conversation.switchTo(id)", conv);
+            page.waitForFunction(
+                    "() => document.getElementById('mainContent').innerText.includes('构建已完成')",
+                    null, WF_10S);
+
+            @SuppressWarnings("unchecked")
+            Map<String, Object> r = (Map<String, Object>) page.evaluate(
+                    "() => { const m=document.getElementById('mainContent');"
+                            + " const bubble=m.querySelector('.chat-item-left .bubble');"
+                            + " return { rows:m.querySelectorAll('.tool-call-row').length,"
+                            + "   inline:m.querySelectorAll('.tool-call-inline').length,"
+                            + "   chips:m.querySelectorAll('.subtask-chip').length,"
+                            + "   wrappers:m.querySelectorAll('.subtask-chip-wrapper').length,"
+                            + "   askuser:m.querySelectorAll('.askuser-wrap').length,"
+                            + "   bubbleText:(bubble?bubble.innerText:'').replace(/\\s+/g,' ').trim() }; }");
+            assertThat(r.get("rows")).as("通用工具折叠行在主界面恒 0").isEqualTo(0);
+            assertThat(r.get("inline")).as("不包 .tool-call-inline").isEqualTo(0);
+            assertThat(r.get("chips")).as("无子任务记录 → 不造 chip").isEqualTo(0);
+            assertThat(r.get("wrappers")).isEqualTo(0);
+            assertThat(r.get("askuser")).isEqualTo(0);
+            assertThat((String) r.get("bubbleText"))
+                    .as("AI 气泡只剩正文")
+                    .contains("构建已完成")
+                    .doesNotContain("mavenBuild").doesNotContain("startSubTask")
+                    .doesNotContain("BUILD SUCCESS").doesNotContain("dimensions");
 
             assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
         }

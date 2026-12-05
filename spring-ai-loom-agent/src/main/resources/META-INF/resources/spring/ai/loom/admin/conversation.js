@@ -274,6 +274,15 @@
         window.__flowSubtaskIndex[ev.data.id] = ev.data;
       }
     });
+    // 工具结果索引：流水接口把 result / isError / durationMs 放在**同 id 的 TOOL_RESULT 事件**里，
+    // TOOL_CALL 事件本身只有 id / name / args。不合并的话 askUser 卡片恒显「未作答」、
+    // 通用行耗时与结果恒空（2026-12-05 回放与实时同构改造时实测）。
+    window.__flowToolResultIndex = {};
+    allEvents.forEach((ev) => {
+      if (ev.type === "TOOL_RESULT" && ev.data && ev.data.id) {
+        window.__flowToolResultIndex[ev.data.id] = ev.data;
+      }
+    });
 
     flowContainer.innerHTML = filtered.map(renderEvent).join("");
     // 工具调用富渲染的折叠交互（askUser 卡片只读，无交互；chip / 通用行可展开）
@@ -446,19 +455,26 @@
               parsedArgs = { _raw: d.args };
             }
           }
+          // 结果 / 耗时来自同 id 的 TOOL_RESULT 事件（见 __flowToolResultIndex 注释）
+          const res = (window.__flowToolResultIndex || {})[d.id];
           const entry = {
             messageType: "TOOL_CALL",
             toolName: d.name,
             toolCallId: d.id,
             arguments: parsedArgs,
-            result: d.result || "",
-            isError: !!d.isError,
-            durationMs: d.durationMs,
+            result: (res && res.result) || d.result || "",
+            isError: res ? !!res.isError : !!d.isError,
+            durationMs: d.durationMs != null ? d.durationMs : res && res.durationMs,
             truncated: !!d.truncated,
           };
-          // 子任务：若同 id 有 SUBTASK 事件则合并（含状态/耗时/结果）
+          // 子任务：若同 id 有 SUBTASK 事件则合并（含状态/耗时/结果）；并行 startSubTasks
+          // 按 prompt 与全部 SUBTASK 事件配对（旧实现只按工具调用 id 查，子任务 id 对不上恒落空）
           const st = (window.__flowSubtaskIndex || {})[d.id];
-          body = window.ToolCallRenderer.render(entry, st);
+          body = window.ToolCallRenderer.render(
+            entry,
+            st,
+            Object.values(window.__flowSubtaskIndex || {}),
+          );
           break;
         }
         let argsHtml = "";

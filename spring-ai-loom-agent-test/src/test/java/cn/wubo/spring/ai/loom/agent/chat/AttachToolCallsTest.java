@@ -59,8 +59,8 @@ class AttachToolCallsTest {
         List<Map<String, Object>> out = ToolCallHistory.inject(
                 messages,
                 repoOf(List.of(
-                        log("call-1", "getCurrentTime", "{\"tz\":\"Asia/Shanghai\"}",
-                                "当前时间：2026-10-06 18:41:52", false, 12, t0),
+                        log("call-1", "startSubTask", "{\"prompt\":\"整理资料\"}",
+                                "[子任务已完成 conv=sub-1] 整理完毕", false, 12, t0),
                         log("call-2", "askUser",
                                 "{\"question\":\"午餐吃面条还是米饭？\",\"header\":\"午餐选择\"," +
                                         "\"optionsJson\":\"[{\\\"label\\\":\\\"面条\\\"},{\\\"label\\\":\\\"米饭\\\"}]\"," +
@@ -73,12 +73,33 @@ class AttachToolCallsTest {
 
         Map<String, Object> first = out.get(0);
         assertThat(first.get("messageType")).isEqualTo("TOOL_CALL");
-        assertThat(first.get("toolName")).isEqualTo("getCurrentTime");
+        assertThat(first.get("toolName")).isEqualTo("startSubTask");
         assertThat(first.get("toolCallId")).isEqualTo("call-1");
-        assertThat(first.get("result")).isEqualTo("当前时间：2026-10-06 18:41:52");
+        assertThat(first.get("result")).isEqualTo("[子任务已完成 conv=sub-1] 整理完毕");
         assertThat(first.get("isError")).isEqualTo(false);
         assertThat(first.get("durationMs")).isEqualTo(12L);
         assertThat(first.get("arguments")).isInstanceOf(Map.class);
+    }
+
+    @Test
+    @DisplayName("主界面回放与实时一致：通用工具调用不注入，只保留 askUser 与子任务工具")
+    void genericToolCallsAreNotInjected() {
+        Instant t0 = Instant.parse("2026-10-06T10:00:00Z");
+        List<Map<String, Object>> out = ToolCallHistory.inject(
+                List.of(),
+                repoOf(List.of(
+                        log("c-1", "getCurrentTime", "{}", "now", false, 1, t0),
+                        log("c-2", "writeFile", "{\"path\":\"a.txt\"}", "ok", false, 2, t0),
+                        log("c-3", "askUser", "{\"question\":\"q\"}", "[用户已回答] a", false, 3, t0),
+                        log("c-4", "startSubTask", "{\"prompt\":\"p\"}", "[子任务已完成 conv=x] r", false, 4, t0),
+                        log("c-5", "startSubTasks", "{\"dimensions\":[\"p1\",\"p2\"]}", "done", false, 5, t0),
+                        log("c-6", "start_sub_task", "{\"prompt\":\"p\"}", "done", false, 6, t0),
+                        log("c-7", "start_sub_tasks", "{\"dimensions\":[\"p1\"]}", "done", false, 7, t0))));
+
+        assertThat(out)
+                .as("实时对话不显示通用工具调用,回放也不应出现(彻底去掉);askUser 卡片与子任务 chip 必须保留")
+                .extracting(e -> e.get("toolName"))
+                .containsExactly("askUser", "startSubTask", "startSubTasks", "start_sub_task", "start_sub_tasks");
     }
 
     @Test
@@ -139,7 +160,7 @@ class AttachToolCallsTest {
 
         List<Map<String, Object>> out = ToolCallHistory.inject(
                 List.of(),
-                repoOf(List.of(log("call-big", "sequentialthinking", "{}", huge, false, 5, t0))));
+                repoOf(List.of(log("call-big", "startSubTasks", "{\"dimensions\":[\"a\"]}", huge, false, 5, t0))));
 
         Map<String, Object> e = out.get(0);
         String result = String.valueOf(e.get("result"));
