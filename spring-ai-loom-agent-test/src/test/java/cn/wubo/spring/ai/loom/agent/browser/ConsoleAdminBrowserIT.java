@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Route;
 import com.microsoft.playwright.options.LoadState;
 import com.microsoft.playwright.options.WaitForSelectorState;
 import org.junit.jupiter.api.AfterEach;
@@ -192,6 +193,162 @@ class ConsoleAdminBrowserIT extends BrowserTestBase {
                     new Page.WaitForSelectorOptions().setTimeout(15000));
             assertThat(consoleErrorsOf(convPage)).as("conversation.html 无 console error").isEmpty();
             convPage.close();
+        }
+    }
+
+    /**
+     * Task 16 / R32-G1(矩阵 D2):admin 流水页「用户插话」徽章。
+     *
+     * <p>数据面(ConversationFlowService B2 豁免分支给 steering USER 行附
+     * {@code data.steering=true})已由 ConversationFlowSteeringTimelineTest 锁死;
+     * 本用例锁渲染面 —— /flow 响应经 route mock 注入两行 USER(一行 steering),
+     * 断言只有豁免行渲染 .flow-steering-badge(文案「用户插话」),turn-initial 行
+     * 无徽章,且页面零 console error。route mock 形态 = AskUserDismissBrowserIT
+     * 历史回放用例先例。
+     */
+    @Test
+    @DisplayName("流水 USER 行 data.steering=true → 渲染「用户插话」徽章;turn-initial 行无徽章")
+    void steeringUserRowRendersBadgeInFlow() {
+        String flowJson = """
+                {
+                  "meta": {"conversationId": "steer-probe", "title": "插话徽章冒烟",
+                           "createdAt": "2026-11-22T10:00:00Z", "updatedAt": "2026-11-22T10:05:00Z",
+                           "username": null},
+                  "stats": {"callCount": 2, "totalTokens": 100, "toolCallCount": 0,
+                            "subtaskCount": 0, "scheduleCount": 0, "errorCount": 0},
+                  "events": [
+                    {"type": "USER", "ts": "2026-11-22T10:00:00Z", "data": {"content": "初始问题"}},
+                    {"type": "ASSISTANT", "ts": "2026-11-22T10:01:00Z",
+                     "data": {"content": "第一轮回复"}},
+                    {"type": "USER", "ts": "2026-11-22T10:02:00Z",
+                     "data": {"content": "补充：请改用中文", "steering": true}},
+                    {"type": "ASSISTANT", "ts": "2026-11-22T10:05:00Z",
+                     "data": {"content": "第二轮回复"}}
+                  ],
+                  "page": 0, "size": 500, "total": 4, "hasMore": false
+                }
+                """;
+        try (BrowserContext ctx = adminContext()) {
+            Page page = newPage(ctx);
+            page.route("**/admin/conversations/steer-probe/flow*",
+                    route -> route.fulfill(new Route.FulfillOptions()
+                            .setStatus(200)
+                            .setContentType("application/json; charset=UTF-8")
+                            .setBody(flowJson)));
+            // 不带 username 参数 → loadNav 跳过,只需 mock /flow 一个端点
+            page.navigate(baseUrl + UI + "admin/conversation.html?id=steer-probe");
+            page.waitForSelector(".flow-event-USER",
+                    new Page.WaitForSelectorOptions().setTimeout(15000));
+
+            // 徽章恰 1 个(两条 USER 里只有 steering 豁免行),文案固定,静态文本无转义面
+            assertThat(page.locator(".flow-steering-badge").count()).isEqualTo(1);
+            assertThat(page.locator(".flow-steering-badge").first().innerText())
+                    .isEqualTo("用户插话");
+            // 徽章挂在插话行(含"补充"文本)的 USER 事件内,而非 turn-initial 行
+            assertThat(page.evaluate(
+                    "() => { const b=document.querySelector('.flow-steering-badge');"
+                            + " const ev=b.closest('.flow-event-USER');"
+                            + " return ev.textContent.includes('补充：请改用中文'); }"))
+                    .isEqualTo(true);
+            assertThat(page.evaluate(
+                    "() => [...document.querySelectorAll('.flow-event-USER')]"
+                            + "   .filter(ev=>!ev.querySelector('.flow-steering-badge'))"
+                            + "   .every(ev=>ev.textContent.includes('初始问题'));"))
+                    .as("turn-initial USER 行不得带徽章").isEqualTo(true);
+            assertThat(consoleErrorsOf(page)).as("流水页徽章渲染零 console error").isEmpty();
+            page.close();
+        }
+    }
+
+    /**
+     * 流水页工具调用渲染（2026-12-05 回放与实时同构改造的 admin 侧锁）。
+     *
+     * <p>流水接口把工具结果放在<b>同 id 的 TOOL_RESULT 事件</b>里，TOOL_CALL 事件本身只有
+     * id / name / args。旧实现直接拿 TOOL_CALL 的 {@code d.result}(恒空)喂渲染器 ⇒
+     * askUser 卡片恒显「未作答」、通用行耗时与结果恒空。本用例锁合并后的渲染：
+     * askUser 已答 + 选中高亮、通用行带耗时、并行子任务按 prompt 配对成 chip。
+     */
+    @Test
+    @DisplayName("流水 TOOL_CALL 合并同 id 的 TOOL_RESULT:askUser 已答高亮、通用行带耗时、并行子任务成 chip")
+    void flowToolCallMergesToolResultForRichRender() {
+        String flowJson = """
+                {
+                  "meta": {"conversationId": "tool-probe", "title": "工具渲染冒烟",
+                           "createdAt": "2026-12-05T07:00:00Z", "updatedAt": "2026-12-05T07:03:00Z",
+                           "username": null},
+                  "stats": {"callCount": 2, "totalTokens": 100, "toolCallCount": 3,
+                            "subtaskCount": 2, "scheduleCount": 0, "errorCount": 0},
+                  "events": [
+                    {"type": "USER", "ts": "2026-12-05T07:00:00Z", "data": {"content": "问题"}},
+                    {"type": "TOOL_CALL", "ts": "2026-12-05T07:00:02Z",
+                     "data": {"id": "tc-ask", "name": "askUser",
+                              "args": "{\\"question\\":\\"先做哪个?\\",\\"header\\":\\"顺序\\",\\"optionsJson\\":\\"[{\\\\\\"label\\\\\\":\\\\\\"先做A\\\\\\"},{\\\\\\"label\\\\\\":\\\\\\"先做B\\\\\\"}]\\",\\"multiSelect\\":false}"}},
+                    {"type": "TOOL_RESULT", "ts": "2026-12-05T07:00:02Z",
+                     "data": {"id": "tc-ask", "name": "askUser", "result": "[用户已回答] 先做A",
+                              "isError": false, "durationMs": 45000}},
+                    {"type": "TOOL_CALL", "ts": "2026-12-05T07:01:00Z",
+                     "data": {"id": "tc-build", "name": "mavenBuild", "args": "{\\"goals\\":\\"package\\"}"}},
+                    {"type": "TOOL_RESULT", "ts": "2026-12-05T07:01:00Z",
+                     "data": {"id": "tc-build", "name": "mavenBuild", "result": "BUILD SUCCESS",
+                              "isError": false, "durationMs": 3200}},
+                    {"type": "TOOL_CALL", "ts": "2026-12-05T07:02:00Z",
+                     "data": {"id": "tc-batch", "name": "startSubTasks",
+                              "args": "{\\"dimensions\\":[\\"维度一\\",\\"维度二\\"]}"}},
+                    {"type": "TOOL_RESULT", "ts": "2026-12-05T07:02:00Z",
+                     "data": {"id": "tc-batch", "name": "startSubTasks", "result": "汇总",
+                              "isError": false, "durationMs": 120000}},
+                    {"type": "SUBTASK", "ts": "2026-12-05T07:02:01Z",
+                     "data": {"id": "sub-11111111-aaaa", "prompt": "维度一", "status": "COMPLETED",
+                              "startedAt": "2026-12-05T07:02:01Z", "finishedAt": "2026-12-05T07:03:01Z",
+                              "durationMs": 60000, "error": null, "result": "ok1"}},
+                    {"type": "SUBTASK", "ts": "2026-12-05T07:02:02Z",
+                     "data": {"id": "sub-22222222-bbbb", "prompt": "维度二", "status": "FAILED",
+                              "startedAt": "2026-12-05T07:02:02Z", "finishedAt": "2026-12-05T07:03:32Z",
+                              "durationMs": 90000, "error": "boom", "result": null}},
+                    {"type": "ASSISTANT", "ts": "2026-12-05T07:03:00Z", "data": {"content": "完成"}}
+                  ],
+                  "page": 0, "size": 500, "total": 10, "hasMore": false
+                }
+                """;
+        try (BrowserContext ctx = adminContext()) {
+            Page page = newPage(ctx);
+            page.route("**/admin/conversations/tool-probe/flow*",
+                    route -> route.fulfill(new Route.FulfillOptions()
+                            .setStatus(200)
+                            .setContentType("application/json; charset=UTF-8")
+                            .setBody(flowJson)));
+            page.navigate(baseUrl + UI + "admin/conversation.html?id=tool-probe");
+            page.waitForSelector(".flow-event-TOOL_CALL",
+                    new Page.WaitForSelectorOptions().setTimeout(15000));
+
+            // askUser:合并 TOOL_RESULT 后才知道"已答",选中项高亮,摘要行给出答案
+            assertThat(page.locator(".askuser-card .askuser-state-ok").count())
+                    .as("askUser 卡片显示已答(旧实现拿不到 result 恒显未作答)").isEqualTo(1);
+            assertThat(page.locator(".askuser-card .askuser-opt-chosen .askuser-opt-label").first().textContent())
+                    .isEqualTo("先做A");
+            assertThat(page.locator(".askuser-summary-text").first().textContent())
+                    .isEqualTo("✓ 先做哪个? → 先做A");
+
+            // 通用工具行:耗时来自 TOOL_RESULT
+            assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-build'] .tool-call-duration").textContent())
+                    .as("通用行耗时来自同 id 的 TOOL_RESULT").isEqualTo("3.2s");
+            // 通用工具行只展示参数:结果仍在 TOOL_RESULT 事件行的「返回值」里,不在两处重复
+            // (合并后的 result 只供 askUser 判状态、供 chip 用);否则取消勾选「工具结果」也藏不住结果。
+            assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-build'] .tool-call-args").count())
+                    .as("通用行仍展示参数").isEqualTo(1);
+            assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-build'] .tool-call-result").count())
+                    .as("通用行不再重复渲染结果段").isZero();
+            assertThat(page.locator(".flow-event-TOOL_RESULT details.flow-result").count())
+                    .as("结果仍在 TOOL_RESULT 事件行(三条工具各一个返回值折叠区)").isEqualTo(3);
+
+            // 并行子任务:按 prompt 与 SUBTASK 事件配对,渲染成 chip(不再退化成通用行)
+            assertThat(page.locator(".subtask-chip-wrapper").count()).isEqualTo(2);
+            assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-batch']").count()).isZero();
+            assertThat(page.locator(".subtask-chip-wrapper .subtask-chip-failed .subtask-chip-id").first().textContent())
+                    .isEqualTo("sub-2222");
+
+            assertThat(consoleErrorsOf(page)).as("流水页工具渲染零 console error").isEmpty();
+            page.close();
         }
     }
 }

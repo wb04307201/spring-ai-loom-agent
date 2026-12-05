@@ -118,6 +118,10 @@ const state = {
   features: { knowledge: true }, // 功能开关(features 端点);默认 true,init 探测后覆写
   selectedSkill: null, // {name, description} | null，用户通过 / 命令精准选中的 Skill
   isStreaming: false,
+  // spec 2026-11-21 agentic-loop-steering Task 11: 输入区三态机 ∈ {IDLE, RUNNING, ASK_PENDING}。
+  // isStreaming 语义不变(= 有活跃流,8 消费点守卫仍生效);inputMode 只管输入区解锁状态。
+  // ASK_PENDING 接线在 Task 13(askUser 卡片 pending 时锁输入 + 提示条)。
+  inputMode: "IDLE",
   controller: null, // AbortController for SSE
   mcps: [],
   skills: [],
@@ -825,6 +829,51 @@ const api = {
     );
     return r.ok ? r.json() : null;
   },
+  /**
+   * steering 插话(Task 11):POST /stream/{convId}/steer,body {message}。
+   * 返回 {status, body} —— 调用方按 **HTTP status** 分支(400 body 无 code,403/429 有)。
+   * 契约:200 {queued:true,messageId} / 200 {queued:false}(无活跃 run 或正在收口,G2)/
+   * 400 空文本或超 8KB / 429 inbox 满(深度上限 20)/ 403 非会话归属。
+   */
+  async steer(convId, message) {
+    const r = await apiFetch(
+      `/spring/ai/loom/stream/${encodeURIComponent(convId)}/steer`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=UTF-8" },
+        body: JSON.stringify({ message }),
+      },
+    );
+    let body = {};
+    try {
+      body = await r.json();
+    } catch (_) {
+      /* 非 JSON 响应(网关错误页等)→ 空对象,status 仍在 */
+    }
+    return { status: r.status, body };
+  },
+  /**
+   * steering 撤回(spec 2026-11-24 retract G1):DELETE /stream/{convId}/steer/{messageId}。
+   * 返回 {status, body}(镜像 api.steer)。契约:200 {retracted:true} /
+   * 200 {retracted:false, reason:"no_active_run"|"not_in_queue"} / 403 非会话归属。
+   * convId 由调用方传**气泡渲染时刻快照**(R20 晚响应防跨会话,与 R28/R34 同哲学)。
+   */
+  async retractSteer(convId, messageId) {
+    const r = await apiFetch(
+      `/spring/ai/loom/stream/${encodeURIComponent(convId)}/steer/${encodeURIComponent(messageId)}`,
+      {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json; charset=UTF-8" },
+      },
+    );
+    let body = {};
+    try {
+      body = await r.json();
+    } catch (_) {
+      /* 非 JSON 响应(网关错误页等)→ 空对象,status 仍在 */
+    }
+    return { status: r.status, body };
+  },
   async streamChat(record, onChunk, onComplete, onError, signal) {
     const resp = await apiFetch(API.stream, {
       method: "POST",
@@ -1352,8 +1401,92 @@ const ui = {
     // （而非新建独立气泡），见 renderMessages 的 TOOL_CALL 分支。
     this._lastBotBubble = item.querySelector(".bubble");
     this.scrollToBottom();
+    // Task 12(G4): 返回节点供 steering 拆分在「转正用户气泡之后」精确插位
+    return item;
   },
 
+  /**
+   * Task 12(G4):纯迭代续跑的<b>同气泡分段</b> —— iteration 帧(index>0)到达时,在当前
+   * 接收输出的气泡内插入「分隔线 + 本迭代思考容器 + 新回答分段」。分隔线/思考/分段都插在
+   * .bubble-actions 之前(操作栏恒在气泡底部)。<b>不开新气泡</b>(G4:只有用户插话拆气泡)。
+   *
+   * @param anchorEl 当前写作目标元素(初始 bot-content / 上一分段 / askUser 重定向的容器)
+   * @param index    迭代序号(0-based;调用方已保证 >0)
+   * @returns {{contentEl: HTMLElement, thinkingContainer: HTMLElement, thinkingBodyEl: HTMLElement}|null}
+   *   新分段的三个挂载点;anchor 已脱离文档或找不到气泡时返回 null(调用方降级,不抛)
+   */
+  startIterationSegment(anchorEl, index, opts) {
+    // Task 14:第三参 { withDivider:false } —— 历史回放复用同一分段机制但**不画分隔线**
+    // (spec §5.6 裁定:迭代分隔线是纯视觉装饰,回放不还原)。live iteration 帧两参调用
+    // 行为逐字节不变(EventBubbleBrowserIT 锁定)。
+    const withDivider = !opts || opts.withDivider !== false;
+    if (!anchorEl || !anchorEl.isConnected) return null;
+    const bubble = anchorEl.closest(".bubble");
+    if (!bubble) return null;
+    const sid = (anchorEl.id || "seg") + "-it-" + index;
+    const actions = bubble.querySelector(".bubble-actions");
+    let divider = null;
+    if (withDivider) {
+      divider = document.createElement("div");
+      divider.className = "iteration-divider";
+      divider.setAttribute("role", "separator");
+      divider.setAttribute("aria-label", "第 " + (Number(index) + 1) + " 轮迭代");
+      divider.innerHTML =
+        `<span class="iteration-divider-label">第 ${Number(index) + 1} 轮</span>`;
+    }
+    const thinkingTpl = document.createElement("div");
+    // 思考分段 markup 与 renderBotMessage 模板同构(toggleThinking 按 id 契约工作)
+    thinkingTpl.innerHTML = `
+ <div class="thinking-container" id="thinking-${sid}" style="display: none;">
+ <div class="thinking-header" onclick="ui.toggleThinking('${sid}')">
+ <span class="thinking-title">思考过程</span>
+ <span class="thinking-arrow" id="arrow-${sid}">▼</span>
+ </div>
+ <div class="thinking-content" id="thinking-content-${sid}">
+ <div class="thinking-body" id="thinking-body-${sid}"></div>
+ </div>
+ </div>`;
+    const thinkingContainer = thinkingTpl.firstElementChild;
+    const contentEl = document.createElement("div");
+    contentEl.id = "iterseg-" + sid;
+    contentEl.className = "bot-content iteration-segment";
+    contentEl.style.margin = "16px";
+    if (actions) {
+      if (divider) bubble.insertBefore(divider, actions);
+      bubble.insertBefore(thinkingContainer, actions);
+      bubble.insertBefore(contentEl, actions);
+    } else {
+      if (divider) bubble.appendChild(divider);
+      bubble.appendChild(thinkingContainer);
+      bubble.appendChild(contentEl);
+    }
+    this.scrollToBottom();
+    return {
+      contentEl,
+      thinkingContainer,
+      thinkingBodyEl: document.getElementById("thinking-body-" + sid),
+    };
+  },
+
+  /**
+   * Task 14(A6/G5/R25):历史回放气泡分组 —— 与 live(Task 12 事件驱动分组)收敛。
+   *
+   * 服务端(Task 10 ChatHistoryAssembler)已按 Instant 把 TOOL_CALL interleave 进消息时间轴,
+   * 响应顺序即时间序。真实 run 的工具完成时刻恒早于其迭代的 ASSISTANT 文本行落库时刻 ⇒
+   * 典型形态 [USER, TOOL(迭代1), ASSISTANT(迭代1), USER(steering), TOOL(迭代2), ASSISTANT(迭代2)]。
+   * 旧前端把 TOOL_CALL 挂 `_lastBotBubble || mainContent` —— 先于本轮 ASSISTANT 到达的工具
+   * 悬浮在 mainContent 顶部(R25 过渡态),或错挂进上一轮气泡(#3 缺陷)。分组规则(spec §5.6/§5.10):
+   *  · USER 行 → 用户气泡 + 开本轮 AI 气泡脚手架(本轮输出与工具都落进它;
+   *    无任何内容/工具的孤儿脚手架在轮次结束移除 —— 未回答的旧会话与改造前形态一致 A1);
+   *  · ASSISTANT 行 → 填当前分段;同轮多条(纯迭代续跑,无 steering 夹行)经
+   *    startIterationSegment(withDivider:false) 同气泡开分段 —— 每段独立思考折叠,
+   *    分隔线不进历史(spec §5.6 裁定,与 live G4 的气泡级分组同构);
+   *  · TOOL_CALL → 缓冲,在分段/轮次收口处(ASSISTANT 填充后、USER 边界、列表末尾)统一
+   *    flush 到"当前分段正文之后、.bubble-actions 之前" —— 恒挂所属气泡内不悬浮。
+   *    旧形态(工具 ts 天然最晚)的 flush 位置 = 旧 _lastBotBubble 挂载位置,A1 逐位一致;
+   *  · 全部文本经 renderMarkdown(sanitize)或 textContent —— steering/助手文本载荷 inert
+   *    (Review Focus 1;旧 origin.innerHTML=原文 是真实 XSS 面,已改 textContent)。
+   */
   renderMessages(messages) {
     this.clearChat();
     this._currentAskUserBubble = null;
@@ -1365,55 +1498,150 @@ const ui = {
     // 后续 TOOL_CALL 会 append 到看不见的元素上（静默丢失）。
     this._lastBotBubble = null;
     if (!messages || messages.length === 0) return;
+
+    let histSeq = 0;
+    let bubble = null; // 当前 AI 气泡的 .bubble 元素
+    let curContent = null; // 当前分段的正文容器
+    let curThinkingBox = null; // 当前分段的思考折叠容器
+    let curThinking = null; // 当前分段的思考正文
+    let curOrigin = null; // 气泡级复制载荷
+    let segFilled = false; // 当前分段是否已消费过一条 ASSISTANT 行
+    let segIndex = 0; // 本气泡已开的分段数
+    let bubbleUsed = false; // 气泡已产出正文或工具(孤儿脚手架守卫)
+    const toolBuffer = [];
+
+    const openScaffold = () => {
+      const id =
+        "hist-" +
+        Date.now() +
+        "-" +
+        ++histSeq +
+        "-" +
+        Math.random().toString(36).slice(2, 6);
+      this.renderBotMessage(id); // 内部已记录 this._lastBotBubble
+      bubble = this._lastBotBubble;
+      curContent = document.getElementById(id);
+      curThinkingBox = document.getElementById("thinking-" + id);
+      curThinking = document.getElementById("thinking-body-" + id);
+      curOrigin = document.getElementById("origin-" + id);
+      segFilled = false;
+      segIndex = 0;
+      bubbleUsed = false;
+    };
+
+    // 工具恒挂进所属气泡内 —— 落位与实时同构,绝不新建独立气泡:
+    //  · askUser → .askuser-slot(在正文之前,实时 askUserCards.render 同位置)
+    //  · 子任务 chip → 气泡末尾(实时 subTaskChips.renderStart 是 bubble.appendChild)
+    //  · 其余(未知 kind 的兜底,当前无产出)→ 正文之后、操作栏之前
+    const flushTools = () => {
+      if (!toolBuffer.length) return;
+      if (!bubble) openScaffold(); // 退化形态(工具先于一切消息):为工具开一个 AI 气泡,绝不悬浮 mainContent
+      const actions = bubble.querySelector(".bubble-actions");
+      for (const node of toolBuffer) {
+        const kind = node.dataset.tcKind || "generic";
+        if (kind === "askuser") {
+          let slot = bubble.querySelector(".askuser-slot");
+          if (!slot) {
+            slot = document.createElement("div");
+            slot.className = "askuser-slot";
+            bubble.insertBefore(slot, bubble.querySelector(".bot-content"));
+          }
+          slot.appendChild(node);
+        } else if (kind === "subtask") {
+          bubble.appendChild(node);
+        } else {
+          bubble.insertBefore(node, actions);
+        }
+        if (window.ToolCallRenderer) window.ToolCallRenderer.bindInteractions(node);
+      }
+      toolBuffer.length = 0;
+      bubbleUsed = true;
+    };
+
+    const pruneScaffold = () => {
+      if (bubble && !bubbleUsed) {
+        const item = bubble.closest(".chat-item-left");
+        if (item) item.remove();
+        if (this._lastBotBubble === bubble) this._lastBotBubble = null;
+      }
+      bubble = null;
+      curContent = null;
+      curThinkingBox = null;
+      curThinking = null;
+      curOrigin = null;
+      segFilled = false;
+      segIndex = 0;
+      bubbleUsed = false;
+    };
+
     for (const msg of messages) {
       const role = msg.messageType || msg.role || msg.getMessage?.();
       const content =
         msg.text || msg.content || msg.getContent?.() || msg.getText?.() || "";
       if (role === "USER" || role === "user") {
+        flushTools(); // 用户行之前缓冲的工具属上一轮(旧形态:工具 ts 最晚)
+        pruneScaffold(); // 上一轮无输出(未回答/立即停止)→ 移除空脚手架
         this.renderUserMessage(content);
+        openScaffold(); // 用户轮次拥有自己的 AI 气泡:先于 ASSISTANT 行到达的工具落在本气泡(R25 收敛)
       } else if (
         role === "ASSISTANT" ||
         role === "assistant" ||
         role === "MODEL"
       ) {
-        const id =
-          "hist-" + Date.now() + "-" + Math.random().toString(36).slice(2, 6);
-        this.renderBotMessage(id);
-        const el = document.getElementById(id);
-        if (el) el.innerHTML = renderMarkdown(content);
-        const origin = document.getElementById("origin-" + id);
-        if (origin) origin.innerHTML = content;
-        // 历史按轮思考：后端 attachThinking 注入 metadata.thinking，
-        // 填进 renderBotMessage 已创建的思考折叠区（默认隐藏，点开可见）
+        if (!bubble) openScaffold(); // 防御:无 USER 行(异常形态/降级尾部)时补开气泡,不悬浮
+        if (segFilled) {
+          // 同轮第二条起 = 纯迭代续跑 → 同一气泡内分段(G4),分隔线不进历史(spec §5.6)
+          const seg = this.startIterationSegment(curContent, ++segIndex, {
+            withDivider: false,
+          });
+          if (seg) {
+            curContent = seg.contentEl;
+            curThinkingBox = seg.thinkingContainer;
+            curThinking = seg.thinkingBodyEl;
+          }
+        }
+        if (curContent) curContent.innerHTML = renderMarkdown(content);
+        // 复制/下载载荷:必须 textContent(旧 innerHTML=原文 会把 <img onerror> 解析执行,
+        // display:none 不阻止 img 加载 —— Review Focus 1)。气泡级跨分段累加,与 live 同构。
+        if (curOrigin) curOrigin.textContent += content || "";
+        // 历史按迭代思考:后端 attachThinking 按 ±10s 配对注入 metadata.thinking,
+        // 填进当前分段的思考折叠区(默认隐藏,点开可见;与 live 每迭代独立折叠同构)
         const thinking = msg.metadata && msg.metadata.thinking;
         if (thinking) {
-          const tc = document.getElementById("thinking-" + id);
-          const tb = document.getElementById("thinking-body-" + id);
-          if (tc) tc.style.display = "";
-          if (tb) tb.innerHTML = renderMarkdown(thinking);
+          if (curThinkingBox) curThinkingBox.style.display = "";
+          if (curThinking) curThinking.innerHTML = renderMarkdown(thinking);
         }
-        // Show actions for historical messages
-        const actions = document.getElementById("actions-" + id);
-        if (actions) actions.style.display = "";
+        const actions = bubble && bubble.querySelector(".bubble-actions");
+        if (actions) actions.style.display = ""; // 有内容 → 操作栏落地
+        segFilled = true;
+        bubbleUsed = true;
+        flushTools(); // 本迭代缓冲的工具落在本分段正文之后(服务端序:工具先于本轮文本行)
       } else if (role === "TOOL_CALL") {
-        // 工具调用条目（后端从 loom_tool_call_log 注入）。
+        // 工具调用条目(后端从 loom_tool_call_log 注入,已按 createdAt interleave;
+        // 只含 askUser 与子任务工具 —— 通用工具实时不显示,回放也不注入)。
+        // 不立即挂载:此刻还无法区分"本轮工具"(后面紧跟其 ASSISTANT 行)与"上一轮尾工具"
+        // (旧形态 ts 最晚)。缓冲,由 flushTools 在分段/轮次收口处挂进所属气泡。
         //
-        // 挂载位置：**上一个 AI 气泡内部**（.bot-content 之后、.bubble-actions 之前），
-        // 而非新建独立气泡 —— 与实时渲染一致（实时也是 bubble.appendChild），
-        // 也符合「一次 AI 回复 = 一个气泡」的心智模型。
-        // 此前渲染成独立 chat-item，视觉上把一次回复拆成了两段。
+        // allowGeneric:false —— 渲染层再兜一层:通用工具条目、以及没有子任务记录的
+        // startSubTask(s) 条目(工具在参数校验阶段就返回,实时没有任何 chip)一律不渲染。
         if (window.ToolCallRenderer) {
-          const host = this._lastBotBubble || this.mainContent;
-          const node = document.createElement("div");
-          node.className = "tool-call-inline";
-          node.innerHTML = window.ToolCallRenderer.render(msg);
-          const actions = host.querySelector(".bubble-actions");
-          if (actions) host.insertBefore(node, actions);
-          else host.appendChild(node);
-          window.ToolCallRenderer.bindInteractions(node);
+          const html = window.ToolCallRenderer.render(msg, null, null, { allowGeneric: false });
+          if (html) {
+            const kind = window.ToolCallRenderer.kindOf(msg);
+            // askUser / 子任务:渲染器产出的根节点本身就是要挂的节点(.askuser-wrap /
+            // .subtask-chip-wrapper),不额外包 .tool-call-inline(实时没有这层)。
+            const tpl = document.createElement("template");
+            tpl.innerHTML = html.trim();
+            for (const node of tpl.content.children) {
+              node.dataset.tcKind = kind;
+              toolBuffer.push(node);
+            }
+          }
         }
       }
     }
+    flushTools();
+    pruneScaffold();
   },
 
   scrollToBottom() {
@@ -1472,27 +1700,190 @@ const ui = {
   },
 
   enableSend() {
-    const ta = document.getElementById("textarea");
-    const btn = document.getElementById("send-btn");
-    ta.disabled = false;
-    btn.disabled = false;
-    btn.textContent = "发送消息";
     state.isStreaming = false;
+    ui._setComposerMode("IDLE");
     ui.setToolbarLocked(false);
+    ui.setAttachmentLocked(false);
     ui.setStopButtonVisible(false);
+    // R20 终帧竞态兜底 + #6 回退纪律(统一走 steering.onStreamEnd:等 ack 灰态→可见终态,
+    // queued:false 回退队列→本地流结束后补发;stop 意图优先则抑制补发并标"未发送(已停止)")。
+    steering.onStreamEnd();
     convStatePanel.refresh(); // refresh after every stream completion
   },
 
   disableSend() {
+    // Task 11 G1: RUNNING 解锁输入区(回车=steering 插话),不再锁 textarea/按钮 ——
+    // 但 isStreaming/工具栏/附件锁/侧栏锁全部保留(N3/N4,8 消费点守卫语义不变)。
+    // 旧文案"发送中..."取消:spec §5.5 裁定按钮文案恒为"发送消息"(结束信号兼容),
+    // 运行中提示改由旁挂 #steering-badge 承担。textarea 清空由 chat.send() 自己负责
+    // (回退补发的 overrideText 路径不碰 textarea,保住用户草稿)。
+    ui._setComposerMode("RUNNING");
+    state.isStreaming = true;
+    steering.onStreamStart();
+    ui.setToolbarLocked(true);
+    ui.setAttachmentLocked(true); // N3: + 附件 / ✎ 画板运行中保持锁定(steer 只收纯文本)
+    ui.setStopButtonVisible(true);
+  },
+
+  /**
+   * 输入区三态机(spec 2026-11-21 Task 11)。state.isStreaming 语义不变(= 有活跃流),
+   * inputMode 只管输入区:IDLE 普通发送 / RUNNING 回车=steering / ASK_PENDING(Task 13)锁输入+提示条。
+   */
+  _IDLE_PLACEHOLDER: null,
+  _setComposerMode(mode) {
+    state.inputMode = mode;
     const ta = document.getElementById("textarea");
     const btn = document.getElementById("send-btn");
-    ta.value = "";
-    ta.disabled = true;
-    btn.disabled = true;
-    btn.textContent = "发送中...";
-    state.isStreaming = true;
-    ui.setToolbarLocked(true);
-    ui.setStopButtonVisible(true);
+    if (!this._IDLE_PLACEHOLDER && ta) this._IDLE_PLACEHOLDER = ta.placeholder;
+    // Task 13(D-2):ASK_PENDING 提示条只在等待回答时可见;离开该态(含 RUNNING 的
+    // dismiss 收敛、IDLE 的流结束)一律隐藏。文案/计数由 askUserCards.refreshHintBar 维护。
+    if (mode !== "ASK_PENDING") {
+      const hb = document.getElementById("ask-hint-bar");
+      if (hb) hb.style.display = "none";
+    }
+    if (mode === "RUNNING") {
+      if (ta) {
+        ta.disabled = false;
+        ta.placeholder = "AI 运行中 · 输入补充,回车在下一轮生效";
+        ta.focus();
+      }
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "发送消息";
+      }
+      const badge = ui._ensureSteeringBadge();
+      if (badge) badge.style.display = "inline-block";
+      return;
+    }
+    if (mode === "ASK_PENDING") {
+      // Task 13 接线:askUser 卡片 pending 时锁 textarea + 提示条(ask-hint-bar)。
+      // 写入方唯一 = askUserCards.syncPendingState(pending>0 时),经本收敛点单口落地(R27)。
+      if (ta) {
+        ta.disabled = true;
+        ta.placeholder = "回答上方卡片,或点「聊聊这个」自由讨论";
+      }
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "发送消息";
+      }
+      const pendingBadge = document.getElementById("steering-badge");
+      if (pendingBadge) pendingBadge.style.display = "none";
+      return;
+    }
+    if (ta) {
+      ta.disabled = false;
+      ta.placeholder = this._IDLE_PLACEHOLDER || "";
+    }
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "发送消息";
+    }
+    const badge = document.getElementById("steering-badge");
+    if (badge) badge.style.display = "none";
+  },
+
+  /** RUNNING 态旁挂 badge(spec §5.5 裁定:不改按钮文案,提示走 badge)。 */
+  _ensureSteeringBadge() {
+    let b = document.getElementById("steering-badge");
+    if (b) return b;
+    const area = document.querySelector(".button-area");
+    if (!area) return null;
+    b = document.createElement("span");
+    b.id = "steering-badge";
+    b.className = "steering-badge";
+    b.textContent = "运行中 · 回车补充下一轮";
+    area.insertBefore(b, area.firstChild);
+    return b;
+  },
+
+  /** N3: + 附件 / ✎ 画板 运行中保持锁定(steer 只收纯文本,mid-run 附件变更 N4 之外)。 */
+  setAttachmentLocked(locked) {
+    for (const id of ["image-add-btn", "canvas-add-btn"]) {
+      const btn = document.getElementById(id);
+      if (!btn) continue;
+      btn.disabled = locked;
+      if (locked) {
+        btn.setAttribute("aria-disabled", "true");
+        btn.title = "请等待 AI 回复完成";
+      } else {
+        btn.removeAttribute("aria-disabled");
+        btn.title = id === "image-add-btn" ? "上传图片/文档" : "画板绘图";
+      }
+    }
+  },
+
+  /** 灰态排队气泡:kind='queued'(已入服务端 inbox,等 steerAck)/ 'fallback'(queued:false/403,本地 complete 后补发)。
+   * convId = 渲染时刻会话快照(spec 2026-11-24 retract,R20 晚响应:撤回 DELETE 朝快照发不朝 live)。 */
+  renderQueuedUser(messageId, text, kind, convId) {
+    const item = document.createElement("div");
+    item.className = "chat-item chat-item-right chat-item-queued";
+    item.dataset.steerState = kind;
+    item.dataset.convId = convId || "";
+    if (messageId) item.dataset.messageId = messageId;
+    const bubble = document.createElement("div");
+    bubble.className = "bubble";
+    // Review Focus 1:插话文本用户可控 —— 只走 textContent,永不 innerHTML / renderMarkdown(XSS inert)
+    const body = document.createElement("div");
+    body.className = "queued-body";
+    body.style.margin = "16px";
+    body.textContent = text;
+    const note = document.createElement("div");
+    note.className = "queued-note";
+    note.textContent =
+      kind === "queued" ? "排队中 · 将在下一轮注入" : "将在本轮结束后作为新消息发送";
+    // ✕ 撤回按钮(spec 2026-11-24 retract):body/note 的兄弟节点,不进任何 textContent 复制载荷;
+    // 点击按 steerState 三分支分派(queued 端点裁决 / fallback·unsent 本地清理)。
+    const retractBtn = document.createElement("button");
+    retractBtn.type = "button";
+    retractBtn.className = "queued-retract-btn";
+    retractBtn.textContent = "✕";
+    retractBtn.title = "撤回";
+    retractBtn.addEventListener("click", () => steering.retractBubble(item));
+    bubble.append(body, note, retractBtn);
+    const avatar = document.createElement("div");
+    avatar.className = "avatar";
+    avatar.innerHTML = `<img src="${userImage}" alt="用户"/>`;
+    item.append(bubble, avatar);
+    this.mainContent.appendChild(item);
+    this.scrollToBottom();
+    return item;
+  },
+
+  /** R20:流结束兜底 —— 仍在等 ack 的灰态一律转"未发送"可见终态(A2)。 */
+  _resolveQueuedAwaits(noteText) {
+    if (!this.mainContent) return;
+    for (const el of this.mainContent.querySelectorAll(
+      '.chat-item-queued[data-steer-state="queued"]',
+    )) {
+      ui._markUnsent(el, noteText);
+    }
+  },
+
+  /** steerAck INJECTED → 灰态转正:去灰 class + 去排队标注(视觉回归普通用户气泡)。 */
+  _promoteQueued(el) {
+    el.classList.remove("chat-item-queued");
+    el.dataset.steerState = "injected";
+    const note = el.querySelector(".queued-note");
+    if (note) note.remove();
+    // G3(spec 2026-11-24 retract):已注入不可撤回 —— ✕ 按钮随 note 一起移除
+    const btn = el.querySelector(".queued-retract-btn");
+    if (btn) btn.remove();
+  },
+
+  /** 可见终态:未发送(stop/护栏/断连收口/回退被抑制)。textContent,绝不 innerHTML。 */
+  _markUnsent(el, noteText) {
+    if (el.dataset.steerState === "unsent") return;
+    el.classList.remove("chat-item-queued");
+    el.classList.add("chat-item-unsent");
+    el.dataset.steerState = "unsent";
+    let note = el.querySelector(".queued-note");
+    if (!note) {
+      note = document.createElement("div");
+      note.className = "queued-note";
+      const bubble = el.querySelector(".bubble");
+      if (bubble) bubble.appendChild(note);
+    }
+    note.textContent = noteText || "未发送";
   },
 
   setStopButtonVisible(visible) {
@@ -1644,6 +2035,8 @@ const conversation = {
     }
     state.conversationId = created.conversationId || created.id;
     state.conversationTitle = defaultTitle;
+    // R28: 异会话残余回退项先标未发送终态(此刻旧气泡还挂在 DOM),再清视图
+    steering.onConversationSwitch();
     ui.clearChat();
     imageUpload.clear();
     await this.loadList();
@@ -1759,6 +2152,9 @@ const conversation = {
     selectedSkillTag.onConversationSwitch();
 
     state.conversationId = id;
+    // R28: 会话已切走 —— 异会话残余回退项就地标未发送终态(旧气泡此刻仍挂 DOM,
+    // renderMessages 清视图前)+ toast 可见;同会话项(切回场景)保留待补发。
+    steering.onConversationSwitch();
     try {
       subtaskPanel.setConvId(id);
     } catch (_) {}
@@ -1820,7 +2216,7 @@ const conversation = {
  * 卡片仅活于当前流:提交/超时/取消后就地定格;刷新页面不重建(历史里只有文本)。
  */
 const askUserCards = (() => {
-  const active = new Map(); // questionId -> { el, timer, submitBtn, countdownEl, summaryEl }
+  const active = new Map(); // questionId -> { el, timer, submitBtn, countdownEl, summaryEl, chatBtn, remaining, dismissing }
 
   function fmtRemaining(sec) {
     const m = Math.floor(sec / 60);
@@ -1828,19 +2224,123 @@ const askUserCards = (() => {
     return `${m}:${String(s).padStart(2, "0")}`;
   }
 
+  /** 当前 pending 卡片数(测试/调试 seam;0 = 可离开 ASK_PENDING)。 */
+  function pendingCount() {
+    return active.size;
+  }
+
+  // ===== Task 13(D-2/G3):ASK_PENDING 收敛 + 「聊聊这个」dismiss + 提示条 =====
+
+  /**
+   * inputMode 单一收敛点(R27):pending>0 → ASK_PENDING;全落定 → 有流回 RUNNING / 无流回 IDLE。
+   * 只经 ui._setComposerMode(全仓唯一输入区状态写口),绝不旁路改 textarea/按钮 ——
+   * enableSend/disableSend 的流生命周期与其互不冲突(它们各自负责 isStreaming/工具栏/stop)。
+   */
+  function syncPendingState() {
+    if (active.size > 0) {
+      ui._setComposerMode("ASK_PENDING");
+    } else {
+      ui._setComposerMode(state.isStreaming ? "RUNNING" : "IDLE");
+    }
+    refreshHintBar();
+  }
+
+  /** ASK_PENDING 提示条(composer 上方,点击滚动到最早 pending 卡片)。懒建。 */
+  function hintBar() {
+    let b = document.getElementById("ask-hint-bar");
+    if (b) return b;
+    const area = document.querySelector(".input-area");
+    const ta = document.getElementById("textarea");
+    if (!area || !ta) return null;
+    b = document.createElement("button");
+    b.id = "ask-hint-bar";
+    b.className = "ask-hint-bar";
+    b.type = "button";
+    b.title = "点击定位到提问卡片";
+    b.addEventListener("click", () => {
+      // JS Map 保插入序 → 第一个 key = 最早 pending 卡片(spec §5.3:定位/计数以最早为准)
+      const first = active.keys().next().value;
+      if (first == null) return;
+      const c = active.get(first);
+      if (c && c.el && c.el.isConnected) {
+        c.el.scrollIntoView({ behavior: "auto", block: "center" });
+      }
+    });
+    area.insertBefore(b, ta);
+    return b;
+  }
+
+  /** 提示条文案:"AI 正在等你回答 · [N 个问题待回答 ·] 剩余 m:ss · ↓定位"(倒计时复用最早卡片 timer)。 */
+  function refreshHintBar() {
+    const b = hintBar();
+    if (!b) return;
+    if (active.size === 0 || state.inputMode !== "ASK_PENDING") {
+      b.style.display = "none";
+      return;
+    }
+    const first = active.values().next().value;
+    const parts = ["AI 正在等你回答"];
+    if (active.size > 1) parts.push(`${active.size} 个问题待回答`);
+    parts.push(`剩余 ${fmtRemaining(Math.max(first ? first.remaining | 0 : 0, 0))}`);
+    parts.push("↓定位");
+    b.textContent = parts.join(" · ");
+    b.style.display = "flex";
+  }
+
+  /**
+   * 「💬 聊聊这个」= D-2 即时 dismiss:POST answer {mode:"DISMISS"}(Task 8 契约,无需 answer 文本)。
+   * 200 → 第五终态"💬 转入对话"(摘要折叠,不可逆,无返回选项;零保活零 deadline 触碰);
+   * 404 → CAS 竞态(超时/停止/选项抢先)→ 静默转"已失效",不重复 freeze、不弹失败 toast;
+   * 其余(400/5xx/网络)→ 按钮恢复可重试(同 ANSWER 的 restorePending 语义)。
+   * 在飞防抖:dismissing 标志 + 按钮 disabled 双保险,双击只发一次 POST。
+   */
+  async function dismiss(qid) {
+    const card = active.get(qid);
+    if (!card || card.dismissing) return;
+    card.dismissing = true;
+    if (card.chatBtn) card.chatBtn.disabled = true;
+    try {
+      const r = await fetch(
+        `/spring/ai/loom/ask/${encodeURIComponent(qid)}/answer`,
+        {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json; charset=UTF-8" },
+          body: JSON.stringify({ mode: "DISMISS" }),
+        },
+      );
+      if (r.ok) {
+        freeze(qid, "💬 转入对话", false);
+      } else if (r.status === 404) {
+        // 服务端已先行落定(超时/取消/选项先到)—— 静默定格,幂等无 toast(Review Focus 4)
+        freeze(qid, "已失效(超时或已取消)", false);
+      } else {
+        card.dismissing = false;
+        if (card.chatBtn) card.chatBtn.disabled = false;
+        showToast(`转入对话失败(HTTP ${r.status}),请重试`, "error");
+      }
+    } catch (e) {
+      card.dismissing = false;
+      if (card.chatBtn) card.chatBtn.disabled = false;
+      showToast("转入对话失败:" + (e.message || "网络错误") + ",请重试", "error");
+    }
+  }
+
   // §1 终态折叠:freeze 后卡片隐藏,显示一行摘要(点击 toggle 展开回看)。
   // answerText 仅"已答"路径传(提交成功时的答案);其余终态传 null。
   // restorePending(可重试失败)不调用本函数 —— 卡片保持可交互(spec D8)。
+  // Task 13(D-2):第五终态 "💬 转入对话"(dismiss 成功),摘要折叠不可逆、无返回选项。
   function freeze(qid, stateText, ok, answerText) {
     const card = active.get(qid);
     if (!card) return;
+    const hadPending = active.size > 0;
     clearInterval(card.timer);
     active.delete(qid);
     card.el.classList.add("askuser-frozen");
     card.el.querySelectorAll("input,button").forEach((n) => (n.disabled = true));
     // 终态隐藏提交按钮:否则按钮会永远停在"提交中..."(submit 在 fetch 前设的
     // 在飞标签,freeze 只 disable 不复位)—— 看起来像卡死。终态语义由徽章表达
-    // (已答 ✓ / 已超时 / 已取消 / 已失效),四种终态共用本函数,无单一合适按钮文案。
+    // (已答 ✓ / 已超时 / 已取消 / 已失效 / 💬 转入对话),五种终态共用本函数,无单一合适按钮文案。
     if (card.submitBtn) card.submitBtn.style.display = "none";
     const badge = card.el.querySelector(".askuser-state");
     if (badge) {
@@ -1853,20 +2353,26 @@ const askUserCards = (() => {
     if (summary) {
       const qEl = card.el.querySelector(".askuser-question");
       const question = qEl ? qEl.textContent : "";
-      const icon = ok ? "✓" : stateText === "已超时" ? "⏳" : "✗";
+      const isChat = stateText === "💬 转入对话";
+      const icon = ok ? "✓" : isChat ? "💬" : stateText === "已超时" ? "⏳" : "✗";
       const tail = ok
         ? answerText || ""
-        : stateText === "已超时"
-          ? "已超时，未作答"
-          : stateText === "已失效(超时或已取消)"
-            ? "已失效"
-            : stateText;
+        : isChat
+          ? "转入自由讨论"
+          : stateText === "已超时"
+            ? "已超时，未作答"
+            : stateText === "已失效(超时或已取消)"
+              ? "已失效"
+              : stateText;
       const textEl = summary.querySelector(".askuser-summary-text");
       if (textEl) textEl.textContent = `${icon} ${question} → ${tail}`;
       summary.classList.toggle("askuser-summary-ok", !!ok);
       card.el.style.display = "none";
       summary.style.display = "flex";
     }
+    // Task 13:本卡落定后同步输入态(末卡 → 解锁回 RUNNING/IDLE)+ 提示条。
+    // hadPending 恒真(freeze 入口已保证 card 在 active 中),保留判空语义防旁路调用。
+    if (hadPending) syncPendingState();
   }
 
   async function submit(qid, ev) {
@@ -1963,7 +2469,12 @@ const askUserCards = (() => {
       const bubbleEl = item.querySelector(".bubble");
       const slot = document.createElement("div");
       slot.className = "askuser-slot";
-      const botContent = bubbleEl.querySelector(".bot-content");
+      // Task 12: 气泡内可能存在多个 .bot-content(迭代分段)—— 取最后一个(当前写作分段),
+      // 卡片回答续写接在最新分段尾部;无分段时 last === 唯一基准容器,行为与旧版一致。
+      const botContents = bubbleEl.querySelectorAll(".bot-content");
+      const botContent = botContents.length
+        ? botContents[botContents.length - 1]
+        : null;
       bubbleEl.insertBefore(slot, botContent);
       ui._currentAnswerEl = botContent;
       ui._currentOriginEl = bubbleEl.querySelector('[id^="origin-"]');
@@ -2007,7 +2518,11 @@ const askUserCards = (() => {
           <div class="askuser-question">${escapeHtml(ev.question)}</div>
           ${ev.background ? `<div class="askuser-background">${escapeHtml(ev.background)}</div>` : ""}
           <div class="askuser-options">${optionsHtml}${customHtml}</div>
-          <button class="askuser-submit">提交答案</button>
+          <div class="askuser-actions">
+            <button class="askuser-submit">提交答案</button>
+            <button class="ask-chat-btn" type="button"
+                    title="不回答以上问题,转入自由讨论">💬 聊聊这个</button>
+          </div>
         </div>`;
     slot.appendChild(wrap);
     ui.scrollToBottom();
@@ -2021,8 +2536,11 @@ const askUserCards = (() => {
       summaryEl.querySelector(".askuser-summary-arrow").textContent = cardHidden ? "▾" : "▸";
     });
     const submitBtn = el.querySelector(".askuser-submit");
+    const chatBtn = el.querySelector(".ask-chat-btn");
     const countdownEl = el.querySelector(".askuser-countdown-num");
     submitBtn.addEventListener("click", () => submit(qid, ev));
+    // Task 13(D-2):「聊聊这个」即时 dismiss(恒有,选项/自定义之后)
+    if (chatBtn) chatBtn.addEventListener("click", () => dismiss(qid));
     // 单选时点选项文字也可提交(减少一次点击);多选保留显式提交
     if (!ev.multiSelect) {
       el.querySelectorAll(".askuser-opt-input").forEach((n) =>
@@ -2044,14 +2562,20 @@ const askUserCards = (() => {
     countdownEl.textContent = fmtRemaining(remaining);
     const timer = setInterval(() => {
       remaining -= 1;
+      cardRef.remaining = remaining;
       if (remaining <= 0) {
         freeze(qid, "已超时", false);
         return;
       }
       countdownEl.textContent = fmtRemaining(remaining);
+      // 提示条倒计时复用最早卡片的 timer(本卡是最早时同步刷新)
+      if (active.keys().next().value === qid) refreshHintBar();
     }, 1000);
 
-    active.set(qid, { el, timer, submitBtn, countdownEl, summaryEl });
+    const cardRef = { el, timer, submitBtn, countdownEl, summaryEl, chatBtn, remaining, dismissing: false };
+    active.set(qid, cardRef);
+    // Task 13:新卡 pending → ASK_PENDING 锁输入 + 提示条(spec §5.3 D′)
+    syncPendingState();
   }
 
   /** 流结束(complete/error/stop)时把仍在等待的卡片定格。 */
@@ -2061,7 +2585,7 @@ const askUserCards = (() => {
     }
   }
 
-  return { render, cancelAllActive };
+  return { render, cancelAllActive, pendingCount };
 })();
 
 // ===================== §1c SubTask chip (spec § 4.3 #1) =====================
@@ -2198,12 +2722,303 @@ const subTaskChips = (() => {
 })();
 
 // ===================== §7 Chat Engine =====================
-const chat = {
-  async send() {
+/**
+ * steering 前端状态机(spec 2026-11-21 Task 11)。
+ *
+ * 职责:RUNNING 态插话发送(api.steer)、灰态排队气泡生命周期(queued → steerAck 转正 /
+ * NOT_INJECTED 未发送 / queued:false·403 本地回退)、#6 回退纪律(补发必须等本地流
+ * complete,不抢 register;stop 意图优先 → 抑制回退标未发送)。
+ */
+const steering = {
+  /**
+   * 本地回退队列:元素 {bubble, text, convId} —— steer 返 queued:false/403 时入队。
+   * convId 为入队时 state.conversationId 快照(R28) —— 补发只投递同会话项,
+   * 防止"一次 run 多条回退,残余项在用户切换会话后被投进另一会话"
+   * (违 per-conversation 隔离 + A2 可见终态)。
+   */
+  _fallback: [],
+  /** stop 意图优先标志:stopStream 置位 → 本流结束时抑制回退补发并标未发送。 */
+  _stopSuppressedFallback: false,
+
+  /** RUNNING 态回车入口(由 chat.send 分派进来)。 */
+  async sendSteering(text) {
+    const convId = state.conversationId;
     const ta = document.getElementById("textarea");
-    const text = ta.value.trim();
+    // 条件清空:await 期间用户可能继续输入(输入区解锁),只清本次插话对应的文本,
+    // 新草稿留在框内;被拒路径(400/429/网络)完全不碰 textarea(文本从未被清)。
+    const consume = () => {
+      if (ta.value.trim() === text) ta.value = "";
+    };
+    if (!convId) {
+      consume();
+      this._queueFallback(convId, text);
+      return;
+    }
+    const res = await api.steer(convId, text);
+    const status = res.status;
+    const body = res.body || {};
+    if (status === 200 && body.queued === true && body.messageId) {
+      // 服务端已入 inbox → 灰态排队气泡(data-message-id 与 ack 帧一一对应)
+      consume();
+      ui.renderQueuedUser(body.messageId, text, "queued", convId);
+      // R20 竞态兜底:steer 响应晚于本地流完成(ack 帧不可能再送达/已随流处理完)
+      // → 立即走 onStreamEnd 把等 ack 灰态转可见终态,不留无主灰态。
+      if (!state.isStreaming) this.onStreamEnd();
+      return;
+    }
+    if (status === 200 || status === 403) {
+      // queued:false(无活跃 run/收口,G2)与 403(R20 新会话 TOCTOU:registry 已注册
+      // 但 user_conversation 行未落)同路径:本地回退气泡 + 等 complete 补发(#6)。
+      consume();
+      this._queueFallback(convId, text);
+      return;
+    }
+    if (status === 429) {
+      // inbox 深度上限(20):toast 提示 —— 文本从未离开输入框,不蒸发、不排队
+      showToast(body.error || "补充消息过多,请等待 AI 处理", "error");
+      return;
+    }
+    if (status === 400) {
+      // 空文本/超 8KB(400 body 无 code,按 HTTP status 分支):文本留在输入框
+      showToast(body.error || "插话发送失败", "error");
+      return;
+    }
+    // 其他(HTTP 5xx/599 网络):文本留在输入框,用户可自行重试;不静默吞(A2)
+    showToast("插话发送失败：HTTP " + status, "error");
+  },
+
+  /**
+   * queued:false/403 回退:灰态气泡(data-steer-state=fallback)+ 本地队列,等 complete。
+   * R28:入队时快照 convId —— 补发只投递同会话项。
+   *
+   * <p>R34(会话快照绑定):入队项一律绑会话 —— 调用方未带 convId(sendSteering 的
+   * `!convId` 防御分支)时,取**入队时刻**的 state.conversationId 快照补绑;若此刻仍无
+   * 会话可绑(真 null —— RUNNING 正常恒有会话,纯防御边界),就地标可见"未发送"终态
+   * (A2 不静默蒸发),**绝不**入"会话无关"队列项:该形态的残余项会跨会话切换存活
+   * (切换守卫对 null 放行保留),在下一条流 complete 被补发进彼时的当前会话,
+   * 违 per-conversation 隔离。
+   */
+  _queueFallback(convId, text) {
+    const bound = convId || state.conversationId;
+    if (!bound) {
+      ui._markUnsent(ui.renderQueuedUser(null, text, "fallback", bound), "未发送(无会话)");
+      return;
+    }
+    const bubble = ui.renderQueuedUser(null, text, "fallback", bound);
+    const entry = { bubble, text, convId: bound };
+    // 0ms 窗承重(spec 2026-11-24 retract §4.2):项被 onStreamEnd shift 进 setTimeout 闭包后
+    // 已不在数组 —— ✕ 点击经气泡上的同一引用置 retracted 标志,闭包顶部检查看到即丢弃。
+    bubble._fallbackItem = entry;
+    this._fallback.push(entry);
+    // 竞态:回退登记时本地流已结束(complete 事件已过,不会再有下一次 complete)
+    // → 立即补发(此刻无活跃 run,不违反 #6 的 register 竞态约束)。
+    if (!state.isStreaming) this.onStreamEnd();
+  },
+
+  /**
+   * SSE steerAck 帧(Task 2/7):INJECTED(含 legacy 缺省)转正;NOT_INJECTED 未发送终态。
+   * Task 12(G4):返回<b>转正的气泡节点</b>(仅 INJECTED 路径)—— chat.send 帧处理器据此
+   * 做事件驱动气泡拆分(封口旧 AI 气泡 + 在转正气泡后插新气泡);NOT_INJECTED / 找不到
+   * 气泡返回 null(不拆分)。
+   */
+  onAck(ack) {
+    if (!ack || !ack.messageId || !ui.mainContent) return null;
+    const el = ui.mainContent.querySelector(
+      `.chat-item-queued[data-message-id="${CSS.escape(ack.messageId)}"]`,
+    );
+    if (!el) return null; // 气泡已随页面切换销毁 / 已被流结束兜底处理 —— 幂等跳过
+    // 幂等:重复 ack(异常时序)不再转正、不再触发拆分
+    if (el.dataset.steerState === "injected") return null;
+    if (ack.status === "NOT_INJECTED") {
+      ui._markUnsent(el, "未发送(已停止)");
+      return null;
+    }
+    ui._promoteQueued(el); // INJECTED / legacy 无 status 默认值
+    return el;
+  },
+
+  /**
+   * 本地流结束回调(enableSend 内调用;error/abort/stop 路径同样汇聚于此)。两件事:
+   * 1) R20 终帧竞态兜底 —— 等 ack 的灰态绝不会再有 steerAck(NOT_INJECTED 帧可能
+   *    被 stop 抢先完成 emitter 降级为仅日志),一律转可见终态(A2 绝不静默蒸发);
+   * 2) #6 回退纪律 —— queued:false/403 的回退只在流真正结束后补发(不抢 register);
+   *    stop 意图优先 —— 用户已点停止则不补发,回退气泡标"未发送(已停止)"。
+   */
+  onStreamEnd() {
+    const stopped = this._stopSuppressedFallback === true;
+    ui._resolveQueuedAwaits(stopped ? "未发送(已停止)" : "未发送(流已结束)");
+    if (stopped) {
+      for (const f of this._fallback) {
+        ui._markUnsent(f.bubble, "未发送(已停止)");
+      }
+      this._fallback = [];
+      // 标志粘滞到下一次 disableSend(onStreamStart 清)—— 在途 steer 响应晚于
+      // complete 到达时,补发路径仍须见到 stop 意图(#6 stop 意图优先)。
+      return;
+    }
+    if (this._fallback.length === 0) return;
+    // 附件仍在上传:普通发送会被 send() 的上传守卫拦 → 本轮不补发,灰态气泡保持可见,
+    // 等下一次 complete 再试(A2)。
+    if (state.pendingImages.some((img) => !img.fileId)) return;
+    // R28 会话隔离:只补发与当前会话匹配的首项。异会话残余(切换时未被标终态的漏网项,
+    // 或入队瞬间会话已切走)→ 就地标未发送终态丢弃,绝不投递到别的会话。
+    while (
+      this._fallback.length > 0 &&
+      this._fallback[0].convId != null &&
+      this._fallback[0].convId !== state.conversationId
+    ) {
+      const stale = this._fallback.shift();
+      if (stale.bubble.isConnected) {
+        ui._markUnsent(stale.bubble, "未发送(已切换会话)");
+      }
+    }
+    if (this._fallback.length === 0) return;
+    const first = this._fallback.shift();
+    // 补发第一条:回退气泡由其后的普通用户气泡取代(remove),走 chat.send(text) 直接
+    // 携带文本(不碰 textarea —— 保住用户在运行期间的草稿;旧实现回填 textarea 会覆盖)。
+    // 其余(罕见:回退期间又插话多条)留在队列,下一条流 complete 时继续补发。
+    // setTimeout 0:延迟到当前 onComplete/onError 回调同步段之后再补发 —— 外层回调
+    // enableSend 之后还会 setStopButtonVisible(false)/loadList 收尾,若同步补发,
+    // 新流 disableSend 刚显示的 stop 按钮会被旧回调后续语句再次隐藏(新流无法停止)。
+    // 气泡保持挂载直到真正补发前一瞬才 remove(重试/切换路径下文本始终可见,A2)。
+    setTimeout(() => {
+      if (first.retracted) return;
+      // 此刻若又处于流中/上传中(极端竞态):回插队首,气泡仍可见,等下一次 complete。
+      if (state.isStreaming || state.pendingImages.some((img) => !img.fileId)) {
+        this._fallback.unshift(first);
+        return;
+      }
+      // R28: 0ms 窗口内发生会话切换 —— 补发绝不能投递到新会话;就地标未发送终态后丢弃。
+      if (first.convId != null && first.convId !== state.conversationId) {
+        if (first.bubble.isConnected) {
+          ui._markUnsent(first.bubble, "未发送(已切换会话)");
+        }
+        return;
+      }
+      first.bubble.remove();
+      chat.send(first.text);
+    }, 0);
+  },
+
+  /**
+   * R28 会话切换钩子(switchTo/createNew 在 state.conversationId 变更后、clearChat/
+   * renderMessages 抹除气泡之前调用):异会话残余回退项就地标未发送终态并清出队列
+   * (气泡随后随视图切换消失,终态已可见 + toast 提示,不静默蒸发);同会话项保留待补发。
+   */
+  onConversationSwitch() {
+    if (this._fallback.length === 0) return;
+    const keep = [];
+    let marked = 0;
+    for (const f of this._fallback) {
+      if (f.convId === state.conversationId || f.convId == null) {
+        keep.push(f);
+        continue;
+      }
+      if (f.bubble.isConnected) {
+        ui._markUnsent(f.bubble, "未发送(已切换会话)");
+      }
+      marked++;
+    }
+    this._fallback = keep;
+    if (marked > 0) {
+      showToast(`已切换会话,${marked} 条排队补充未发送`, "warning");
+    }
+  },
+
+  /** stopStream 调用:抑制回退补发(stop 意图优先),剩余在队回退气泡由 enableSend 标未发送。 */
+  suppressFallbackOnStop() {
+    this._stopSuppressedFallback = true;
+  },
+
+  /**
+   * ✕ 撤回点击分派(spec 2026-11-24 retract §4.2):按气泡 steerState 三分支。
+   * 核心原则:前端灰态只是提示,服务端原子移除结果才是权威 —— queued 分支不预判状态,
+   * 失败后由 ack/汇聚点裁决终态;injected 无按钮(G3),状态已迁移时按新分支走或忽略。
+   */
+  async retractBubble(el) {
+    if (!el || !el.isConnected) return;
+    const st = el.dataset.steerState;
+    if (st === "queued") {
+      let res;
+      try {
+        // convId 取气泡渲染时刻快照(R20 晚响应:live state 可能已切走,与 R28/R34 同哲学)
+        res = await api.retractSteer(
+          el.dataset.convId || state.conversationId,
+          el.dataset.messageId,
+        );
+      } catch (_) {
+        // 网络错误:气泡保留,可重试(端点幂等)
+        showToast("未能撤回,消息可能已注入", "error");
+        return;
+      }
+      // await 期间 ack/stop 可能已把气泡迁移到终态 → 按新状态重新分派(不覆盖终态)
+      if (!el.isConnected) return;
+      if (el.dataset.steerState !== "queued") {
+        this.retractBubble(el);
+        return;
+      }
+      if (res.status === 200 && res.body && res.body.retracted === true) {
+        el.remove();
+        showToast("已撤回");
+      } else {
+        // retracted:false(任意 reason)/403/5xx:保留气泡不预判 —— INJECTED ack 转正 /
+        // NOT_INJECTED ack 标未发送 / 流结束汇聚点兜底,绝不静默蒸发(A2)
+        showToast("未能撤回,消息可能已注入", "error");
+      }
+      return;
+    }
+    if (st === "fallback") {
+      // 纯本地双腿(spec §4.2,两腿承重不同不可互替):
+      // ① 闭包标志(防幽灵发送):onStreamEnd 的 setTimeout 闭包已持同一引用,顶部检查看此标志;
+      //    项已 shift 出数组时经气泡 expando 到达同一对象(0ms 窗,brief 伪码 find-only 缺口);
+      // ② 数组移除(防死项复活):stop/切换遍历不再把已撤回项当存活项处置。
+      const f = el._fallbackItem || this._fallback.find((x) => x.bubble === el);
+      if (f) {
+        f.retracted = true;
+        const i = this._fallback.indexOf(f);
+        if (i >= 0) this._fallback.splice(i, 1);
+      }
+      el.remove();
+      return;
+    }
+    if (st === "unsent") {
+      // 本地队列引用早已清空,但服务端 inbox 未必 —— 断连/流结束无 ack 的 R20 兜底路径
+      // 不 post stop,服务端可能仍活并注入该消息。尽力而为发一次幂等 DELETE 阻止注入,
+      // 结果一律忽略(可能 no_active_run/not_in_queue),DOM 移除不等待网络(final-fix Issue 2)。
+      if (el.dataset.messageId && el.dataset.convId) {
+        api.retractSteer(el.dataset.convId, el.dataset.messageId).catch(() => {});
+      }
+      el.remove();
+      return;
+    }
+    // injected:G3 不可撤回(按钮已随转正移除,此分支纯防御)
+  },
+
+  /** disableSend(新流开始)调用:防御式复位 stop 抑制标志(正常路径已在 onStreamEnd 消费)。 */
+  onStreamStart() {
+    this._stopSuppressedFallback = false;
+  },
+};
+
+const chat = {
+  /**
+   * overrideText(仅 steering 回退补发用):文本不进 textarea,保住用户期间的草稿。
+   * Task 11: state.isStreaming(RUNNING)下文本输入 = steering 插话,不走普通发送。
+   */
+  async send(overrideText) {
+    const ta = document.getElementById("textarea");
+    const text = overrideText != null ? String(overrideText) : ta.value.trim();
     if (!text && !state.isStreaming) {
       showToast("请输入消息内容", "error");
+      return;
+    }
+
+    // Task 11: RUNNING 态空文本 no-op(不弹旧错误),非空文本走 steering 插话,
+    // 绝不走普通发送(否则二次注册流)。附件守卫只在 IDLE 普通发送路径生效
+    // (N3:steer 只收纯文本,mid-run 附件变更不在第一期范围)。
+    if (state.isStreaming) {
+      if (!text) return;
+      await steering.sendSteering(text);
       return;
     }
 
@@ -2221,18 +3036,99 @@ const chat = {
       if (!state.conversationId) return;
     }
 
+    // 旧 disableSend() 负责清空 textarea;Task 11 起 disableSend 不再动文本(RUNNING
+    // 解锁输入,清空是"消费"动作归 send 路径)。回退补发(overrideText)不碰 textarea。
+    if (overrideText == null) ta.value = "";
+
     ui.renderUserMessage(text, state.pendingImages.slice());
     ui.disableSend();
 
     const id = Date.now();
     ui.renderBotMessage(id);
 
-    const answerEl = document.getElementById(id);
-    const originEl = document.getElementById("origin-" + id);
-    const thinkingEl = document.getElementById("thinking-body-" + id);
-
+    // Task 12(G4)事件驱动渲染目标 —— 本次流式回答的"当前写入气泡/分段"状态。
+    // 帧处理器不再硬绑初始气泡:cur* 可变,由 steerAck INJECTED 拆分(splitBubbleForSteering)
+    // 与 iteration 帧(ui.startIterationSegment)共同驱动;askUser 卡片重定向(ui._current*)
+    // 仍按既有优先级生效(只改 _current*,不改 curBubbleId 归属的气泡级 origin/操作栏)。
+    //  - answerText : 当前"写作分段"累加文本(iteration 分段时复位)
+    //  - bubbleOriginText : 当前"气泡"完整原始文本(split 时复位,跨分段累加)
+    //    —— origin-{bubbleId} 复制/下载载荷恒为整气泡文本(G4:分段是气泡内部事)
+    //  - reasonText : 当前"思考分段"累加文本(iteration/split 均复位;思考按迭代独立折叠)
+    let curBubbleId = id;
+    let curAnswerEl = document.getElementById(id);
+    let curOriginEl = document.getElementById("origin-" + id);
+    let curThinkingContainer = document.getElementById("thinking-" + id);
+    let curThinkingEl = document.getElementById("thinking-body-" + id);
     let answerText = "";
+    let bubbleOriginText = "";
     let reasonText = "";
+    let splitSeq = 0;
+
+    /**
+     * Task 12(G4):steerAck INJECTED → 事件驱动拆分。旧 AI 气泡封口(操作栏落地),
+     * 紧接"刚转正的用户插话气泡"之后新建 AI 气泡并切换写入目标 —— 时间线恒为
+     * 旧 AI → 用户插话 → 新 AI。askUser 重定向(_current*)一并清除:插话前卡片
+     * 留在旧气泡(已冻结),插话后新卡片/工具 chip 归属新气泡。
+     * @param promotedEl 刚转正的灰态气泡节点(steering.onAck 返回);为空则退回 append 末尾
+     */
+    const splitBubbleForSteering = (promotedEl) => {
+      // 1) 封口旧气泡:操作栏落地(此后旧气泡只读)
+      const oldActions =
+        ui._currentActionsEl || document.getElementById("actions-" + curBubbleId);
+      if (oldActions) oldActions.style.display = "";
+      // 2) 新气泡(字符串 id 避免与 Date.now() 初生气泡同毫秒撞 id)
+      const newId = "steer-" + Date.now() + "-" + ++splitSeq;
+      const item = ui.renderBotMessage(newId);
+      // 精确插位:转正气泡之后。多插话排队时保证时间线单调(后拆的气泡紧跟其插话)。
+      // promotedEl 缺席(竞态:气泡已随视图切换销毁)时保持 renderBotMessage 的 append 末尾。
+      if (promotedEl && promotedEl.parentNode && item) {
+        promotedEl.after(item);
+      }
+      curBubbleId = newId;
+      curAnswerEl = document.getElementById(newId);
+      curOriginEl = document.getElementById("origin-" + newId);
+      curThinkingContainer = document.getElementById("thinking-" + newId);
+      curThinkingEl = document.getElementById("thinking-body-" + newId);
+      answerText = "";
+      bubbleOriginText = "";
+      reasonText = "";
+      // 3) 重定向写入目标到新气泡(askUser/历史侧的 _current* 语义一并复位)
+      ui._currentAnswerEl = curAnswerEl;
+      ui._currentOriginEl = curOriginEl;
+      ui._currentActionsEl = document.getElementById("actions-" + newId);
+      ui._currentBubbleId = newId;
+      ui._currentAskUserBubble = null;
+      ui.scrollToBottom();
+    };
+
+    /**
+     * Task 12(G4):iteration 帧(index>0,后端仅续跑时发)→ 同一气泡内分段,不开新气泡。
+     * 插入轻量分隔线 + 新思考折叠容器 + 新回答分段;回答累加器复位(分段独立渲染),
+     * 气泡级复制载荷跨分段继续累加;思考累加器复位(每迭代独立,与后端按轮 flush 对齐)。
+     * 空气泡跳过规则:刚被 steerAck 拆分出的新气泡尚未产出任何文本时,拆分本身已承担
+     * 迭代边界(续跑注入 ack 先发、iteration 帧紧随其后),再加分段会在气泡顶部留下
+     * 无意义的分隔线 —— 直接并入当前分段。
+     */
+    const handleIterationFrame = (index) => {
+      if (!answerText && !bubbleOriginText && !reasonText) return;
+      const anchor = ui._currentAnswerEl || curAnswerEl;
+      const seg = ui.startIterationSegment(anchor, index);
+      if (!seg) return; // anchor 已游离(异常时序):本迭代文本并入当前分段,不抛错
+      curAnswerEl = seg.contentEl;
+      curThinkingContainer = seg.thinkingContainer;
+      curThinkingEl = seg.thinkingBodyEl;
+      answerText = "";
+      reasonText = "";
+      // 分段是气泡内部之事:_current* 重定向(askUser 容器)若正指向本气泡,切换到新分段
+      if (
+        ui._currentAnswerEl &&
+        ui._currentAnswerEl.closest &&
+        ui._currentAnswerEl.closest(".chat-item-left") ===
+          seg.contentEl.closest(".chat-item-left")
+      ) {
+        ui._currentAnswerEl = seg.contentEl;
+      }
+    };
 
     const record = {
       message: text,
@@ -2273,30 +3169,46 @@ const chat = {
           if (data.askUser) {
             askUserCards.render(data.askUser);
           }
+          // Task 11: steering 插话确认帧 —— 灰态气泡转正(INJECTED)/ 未发送终态(NOT_INJECTED)。
+          // legacy 1-arg 帧无 status 字段,默认 INJECTED(Task 2 SteerAck 兼容构造器契约)。
+          // Task 12(G4):INJECTED = 插话已进模型输入 → 之后的 AI 输出属于新气泡,
+          // 事件驱动拆分必须在内容写入之前处理(同帧携带 steerAck+content 时内容进新气泡)。
+          if (data.steerAck) {
+            const promotedEl = steering.onAck(data.steerAck);
+            if (promotedEl) splitBubbleForSteering(promotedEl);
+          }
+          // Task 12(G4):迭代边界帧 —— 后端仅在外层续跑(beginIteration idx>0)发送;
+          // 同气泡内分段(不开新气泡)。空气泡刚拆出时跳过(拆分本身已承担边界,避免冗余分隔线)。
+          if (data.iteration && data.iteration.index > 0) {
+            handleIterationFrame(data.iteration.index);
+          }
           // reasoning content
           if (data.reasoningContent) {
-            const thinkingContainer = document.getElementById("thinking-" + id);
-            if (thinkingContainer) thinkingContainer.style.display = "";
+            if (curThinkingContainer) curThinkingContainer.style.display = "";
             reasonText += data.reasoningContent;
-            if (thinkingEl) thinkingEl.innerHTML = renderMarkdown(reasonText);
+            if (curThinkingEl)
+              curThinkingEl.innerHTML = renderMarkdown(reasonText);
           }
           // answer content
           if (data.content) {
             answerText += data.content;
-            const targetEl = ui._currentAnswerEl || answerEl;
-            const targetOrigin = ui._currentOriginEl || originEl;
+            bubbleOriginText += data.content;
+            const targetEl = ui._currentAnswerEl || curAnswerEl;
+            const targetOrigin = ui._currentOriginEl || curOriginEl;
             if (targetEl) targetEl.innerHTML = renderMarkdown(answerText);
             // origin-* is the "copy raw / download" payload; it is read
             // via textContent downstream, so write raw text rather than
             // parsing it as HTML. Keeps `<img onerror>` etc. inert.
-            if (targetOrigin) targetOrigin.textContent = answerText;
+            // Task 12: bubble 级全文(跨迭代分段累加,拆分气泡时复位)。
+            if (targetOrigin) targetOrigin.textContent = bubbleOriginText;
           }
           ui.scrollToBottom();
         },
         () => {
           askUserCards.cancelAllActive("已结束");
           // complete
-          const actionsEl = ui._currentActionsEl || document.getElementById("actions-" + id);
+          const actionsEl =
+            ui._currentActionsEl || document.getElementById("actions-" + curBubbleId);
           if (actionsEl) actionsEl.style.display = "";
           ui._currentAskUserBubble = null;
           ui._currentAnswerEl = null;
@@ -2315,15 +3227,18 @@ const chat = {
         (error) => {
           askUserCards.cancelAllActive("已取消");
           // error
-          const actionsEl = ui._currentActionsEl || document.getElementById("actions-" + id);
+          const actionsEl =
+            ui._currentActionsEl || document.getElementById("actions-" + curBubbleId);
           if (actionsEl) actionsEl.style.display = "";
+          // Task 12: 错误文本落进"当前"气泡分段(拆分/分段后不能写回初始气泡)
+          const errTarget = ui._currentAnswerEl || curAnswerEl;
           ui._currentAskUserBubble = null;
           ui._currentAnswerEl = null;
           ui._currentOriginEl = null;
           ui._currentActionsEl = null;
           ui._currentBubbleId = null;
-          if (answerEl)
-            answerEl.innerHTML +=
+          if (errTarget)
+            errTarget.innerHTML +=
               '<br/><span style="color:var(--error-color)">发送失败：' +
               escapeHtml(error.message || "未知错误") +
               "</span>";
@@ -2335,8 +3250,9 @@ const chat = {
     } catch (error) {
       // AbortError = user-initiated stop, not a failure.
       if (!(error && error.name === "AbortError")) {
-        if (answerEl)
-          answerEl.innerHTML +=
+        const errTarget = ui._currentAnswerEl || curAnswerEl;
+        if (errTarget)
+          errTarget.innerHTML +=
             '<br/><span style="color:var(--error-color)">发送失败：' +
             escapeHtml(error.message || "未知错误") +
             "</span>";
@@ -2351,6 +3267,9 @@ const chat = {
   /** 主动停止 AI 流：调 /stream/{convId}/stop */
   async stopStream() {
     if (!state.isStreaming || !state.conversationId) return;
+    // Task 11 #6: stop 意图优先 —— 在途 queued:false 回退不再补发,abort 触发
+    // onComplete→enableSend→steering.onStreamEnd 统一把所有灰态标"未发送(已停止)"(A2)。
+    steering.suppressFallbackOnStop();
     const convId = state.conversationId;
     const btn = document.getElementById("stop-btn");
     if (btn) {
@@ -7040,6 +7959,8 @@ window._loomAgent = {
   imageUpload,
   auth,
   chat,
+  steering,
+  askUserCards, // Task 13 测试缝:onFrame 同一 render 入口 + pendingCount(浏览器 IT 注入卡片事件帧)
   conversation,
   ui,
   fileMgr,

@@ -532,7 +532,7 @@ Spring AI supports multiple model providers. Switch by configuring the correspon
 
 | Item | Details |
 |-----------------|---------------------------------------------------------------------------------|
-| **Default** | Library ships `__init.sql` (base schema + admin seed) and `__subtask_and_schedule.sql` (sub-task / schedule tables + sidebar columns) at `classpath:db/migration/`. Application modules add their own migration (e.g. `__xxx.sql`) in the same `classpath:db/migration/`; Spring Boot's default Flyway runs them in version order on a single `flyway_schema_history` table. Library does **not** override Flyway's default location or history table. |
+| **Default** | Library ships `V1.0__init.sql` (base schema + admin seed), `V2.0__init.sql` and `V2.1__add_chat_steering_and_chat_round.sql` at `classpath:db/migration/`. `V1.0` and `V2.0` are frozen as the v1.2.1 baseline; every later library change is a new `V2.<n>__<desc>.sql` (version above the highest released one, additive and idempotent). Application modules add their own migrations in the same `classpath:db/migration/`; Spring Boot's default Flyway runs them in version order on a single `flyway_schema_history` table. Library does **not** override Flyway's default location or history table (it only sets `baseline-on-migrate` with `baseline-version=0`). **Version rule for application migrations**: use a version higher than the library's current highest one — Flyway treats a pending migration whose version is lower than the highest applied version as `Ignored` (not executed; startup fails when validation is on). |
 
 ---
 
@@ -572,7 +572,7 @@ Beyond configuring the MCP servers (via the `mcp_server` table), you can fully r
 | 方式 | 适合 | 入口 |
 |---|---|---|
 | 控制台（admin） | demo 数据 / 一次性 seed | 浏览器登录 admin → 控制台 → Skill 市场 |
-| 业务模块 SQL | 业务模块作者 seed 自己的 mcp / skill | `src/main/resources/db/migration/V1__xxx.sql`（已被库占用，业务用 V1 或 + 即可） |
+| 业务模块 SQL | 业务模块作者 seed 自己的 mcp / skill | `src/main/resources/db/migration/V<版本>__xxx.sql`（版本号须大于库当前最大版本，见 §3.7） |
 | 真实用户 | 用户自建 | 聊天 UI 技能库 → 我的 Tab → + 新建 |
 | REST API | 程序化操作 | [./API.md → §6 Skill Management](./API.md#6-skill-management) |
 

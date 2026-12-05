@@ -416,6 +416,113 @@ body {
   border-top-right-radius: 4px;
 }
 
+/* ===== steering 灰态排队气泡 + 运行中 badge(Task 11, spec 2026-11-21 §5.5) =====
+   灰态 = 插话已接受(服务端 inbox 或本地回退排队),尚未注入本轮模型上下文;
+   steerAck INJECTED 转正 = 移除灰 class 回归普通用户气泡;
+   未发送(终态)= 更弱 + 标注(A2 绝不静默蒸发)。
+   色值全部复用 F-2 后 a11y token(--text-secondary #475569 / --text-muted #64748b 等)。 */
+.chat-item-queued .bubble {
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-color);
+  box-shadow: none;
+  opacity: 0.75;
+}
+
+.chat-item-queued .queued-note {
+  margin: -8px 16px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+/* ✕ 撤回按钮(spec 2026-11-24 retract §4.3):气泡右上角小按钮,body/note 兄弟节点,
+   不改气泡布局骨架(.bubble 已 position:relative);色值复用 a11y token,禁废弃色。 */
+.queued-retract-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.queued-retract-btn:hover {
+  background: var(--secondary-color);
+  color: var(--text-secondary);
+}
+
+/* steerAck NOT_INJECTED / stop 抑制 / 流结束兜底:可见终态,文本仍留气泡内 */
+.chat-item-unsent .bubble {
+  background: var(--bg-primary);
+  color: var(--text-muted);
+  border: 1px dashed var(--border-color);
+  box-shadow: none;
+  opacity: 0.55;
+}
+
+.chat-item-unsent .queued-note {
+  margin: -8px 16px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.steering-badge {
+  display: none;
+  align-self: center;
+  margin-left: 8px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  background: var(--secondary-color);
+  border: 1px solid var(--border-color);
+}
+
+/* ===== Task 12: agentic-loop 迭代分段(spec 2026-11-21 steering,G4) =====
+   iteration 帧(纯续跑)在<b>同一 AI 气泡内</b>画轻量分隔线开新分段;只有用户插话
+   才拆新气泡。分隔线/分段容器全部复用既有 a11y token,无新增颜色。 */
+.iteration-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 16px 8px;
+}
+
+.iteration-divider::before,
+.iteration-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-color);
+}
+
+.iteration-divider-label {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  white-space: nowrap;
+  color: var(--text-muted);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+}
+
+/* 迭代分段的回答容器:与 .bot-content 同款但去掉顶部外边距(上方已有分隔线定位) */
+.iteration-segment {
+  margin-top: 0 !important;
+}
+
 /* User attachment strip — shown above the user message text so users can
    visually confirm what they sent (image thumbnails or doc-icon chips). */
 .user-attachments {
@@ -4003,6 +4110,28 @@ textarea::placeholder {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .askuser-summary-arrow { flex: none; font-size: 12px; }
+/* ===== Task 13(D-2/G3):「聊聊这个」即时 dismiss + ASK_PENDING 提示条 ===== */
+.askuser-actions { display: flex; align-items: center; gap: 10px; }
+.ask-chat-btn {
+  background: var(--bg-secondary, #f8fafc); color: var(--text-secondary, #475569);
+  border: 1px solid var(--border-color, #e2e8f0); border-radius: 8px;
+  padding: 7px 14px; font-size: 13px; cursor: pointer;
+  transition: border-color .15s, color .15s;
+}
+.ask-chat-btn:hover:not(:disabled) { border-color: var(--primary-color, #4f46e5); color: var(--primary-color, #4f46e5); }
+.ask-chat-btn:disabled { opacity: .5; cursor: not-allowed; }
+/* 第五终态徽章(实时 freeze + tool-call-renderer 历史只读共用) */
+.askuser-state-chat { color: var(--primary-color, #4f46e5); font-weight: 600; }
+/* composer 上方提示条:仅 ASK_PENDING 可见(js 控制 display) */
+.ask-hint-bar {
+  display: none; align-items: center; gap: 6px; margin: 0 0 8px; padding: 6px 14px;
+  width: fit-content; max-width: 100%; box-sizing: border-box;
+  border: 1px solid var(--border-color, #e2e8f0); border-radius: 999px;
+  background: var(--bg-secondary, #f8fafc); color: var(--text-secondary, #475569);
+  font-size: 12px; cursor: pointer;
+  transition: border-color .15s, color .15s;
+}
+.ask-hint-bar:hover { border-color: var(--primary-color, #4f46e5); color: var(--primary-color, #4f46e5); }
 
 /* ===================== Canvas Board（画板绘图模态框） ===================== */
 .canvas-modal-content {
@@ -4276,11 +4405,26 @@ textarea::placeholder {
 .subtask-detail-status.cancelled { color: #8c8c8c; }
 @keyframes spin { 100% { transform: rotate(360deg); } }
 
-/* #2: Back-to-bottom floating button */
+/* 消息区定位容器:回到底部按钮的锚点。高度由 flex:1 撑满,底边 = 滚动视口底边。 */
+.chat-content-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* #2: Back-to-bottom floating button
+ * 锚定在 .chat-content-wrap(position:relative)底边 = 滚动视口底边:
+ * 按钮恒浮在【消息区】右下角,会话状态条 / 输入区显隐或变高都不会压到它们。
+ * 历史缺陷:① 原为 .main-area 直接子元素而 .main-area 是 position:static → 实际锚定视口,
+ *          bottom:90px 落进 233px 高的输入区,压住 textarea 右端;
+ *          ② 曾改为锚定 .input-area 上沿(bottom:100%),但会话状态条正好夹在消息区与
+ *          输入区之间 → 状态条可见时按钮压住状态条右端。 */
 .back-to-bottom-btn {
   position: absolute;
-  right: 20px;
-  bottom: 90px;
+  right: 24px; /* = .chat-content 的 padding-x,与输入框右缘对齐 */
+  bottom: 16px;
   padding: 8px 14px;
   background: var(--primary-color, #4f46e5);
   color: white;
@@ -4295,6 +4439,14 @@ textarea::placeholder {
   z-index: 100;
 }
 .back-to-bottom-btn.visible { opacity: 1; pointer-events: auto; }
+
+/* 窄屏 padding-x 收到 16px,按钮右缘跟着收。
+ * 必须放在基础规则【之后】:同为单类选择器,源码顺序靠后者胜。 */
+@media (max-width: 768px) {
+  .back-to-bottom-btn {
+    right: 16px;
+  }
+}
 
 /* #3: askUser in same bubble — reduce gap */
 .askuser-bubble .askuser-slot { margin-bottom: 0; }

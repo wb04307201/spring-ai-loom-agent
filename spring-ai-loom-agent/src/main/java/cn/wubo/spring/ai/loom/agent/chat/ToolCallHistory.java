@@ -7,11 +7,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.ai.chat.messages.Message;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * 把 {@code loom_tool_call_log} 里的工具调用注入历史消息列表。
@@ -35,6 +37,10 @@ import java.util.Map;
  *   "truncated": false, "createdAt": "2026-10-06T10:00:00Z" }
  * }</pre>
  *
+ * <p><b>注入范围</b>：只注入主聊天界面回放会渲染的 {@code askUser} 与子任务工具
+ * （{@link #CHAT_RENDERED_TOOLS}）—— 实时对话不显示通用工具调用，回放保持一致；
+ * 通用工具的完整审计在 admin 流水页。
+ *
  * <p><b>截断策略</b>：{@code result} 上限 {@value #MAX_RESULT_CHARS} 字符、
  * {@code arguments} 上限 {@value #MAX_ARGS_CHARS} 字符，超出则截断并置
  * {@code truncated=true}。{@code askUser} 的 {@code optionsJson} **豁免截断** ——
@@ -57,6 +63,34 @@ public final class ToolCallHistory {
     /** 前端据此分派渲染器。 */
     public static final String MESSAGE_TYPE = "TOOL_CALL";
 
+    /**
+     * 主聊天界面回放会渲染成富 UI 的工具 —— 只有这些才注入历史响应。
+     *
+     * <p><b>为什么过滤</b>:实时对话**不显示**通用工具调用(只浮出 askUser 卡片与子任务 chip),
+     * 回放若把 17 行工具调用塞进气泡,刷新前后看到的是两种界面。注入机制本就是为
+     * "历史回看时 askUser 卡片与子任务 chip 不消失"而建(见类 javadoc),通用工具是顺带产物。
+     * admin 流水页({@code /admin/conversations/{id}/flow})直读 {@code loom_tool_call_log},
+     * 完整审计不受影响。
+     *
+     * <p>子任务工具同时认 camelCase(Spring AI 按方法名注册)与 snake_case 两种写法。
+     */
+    static final Set<String> CHAT_RENDERED_TOOLS = Set.of(
+            "askUser", "startSubTask", "startSubTasks", "start_sub_task", "start_sub_tasks");
+
+    /** 子任务工具名(单数=一个 chip,复数=并行多个 chip)。 */
+    static final Set<String> SUBTASK_TOOLS = Set.of(
+            "startSubTask", "startSubTasks", "start_sub_task", "start_sub_tasks");
+
+    /** 是否为主界面回放会渲染的工具(askUser / 子任务);null 与通用工具都返回 false。 */
+    static boolean isChatRenderedTool(String toolName) {
+        return toolName != null && CHAT_RENDERED_TOOLS.contains(toolName);
+    }
+
+    /** 是否为子任务工具。 */
+    static boolean isSubtaskTool(String toolName) {
+        return toolName != null && SUBTASK_TOOLS.contains(toolName);
+    }
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private ToolCallHistory() {
@@ -75,7 +109,11 @@ public final class ToolCallHistory {
             List<ToolCallLog> rows = repo.findByConversationId(conversationId);
             if (rows == null || rows.isEmpty()) return List.of();
             List<Map<String, Object>> out = new ArrayList<>(rows.size());
-            for (ToolCallLog r : rows) out.add(toEntry(r));
+            for (ToolCallLog r : rows) {
+                // 与实时对话一致:通用工具调用不进主界面回放(见 CHAT_RENDERED_TOOLS)。
+                if (r == null || !isChatRenderedTool(r.toolName())) continue;
+                out.add(toEntry(r));
+            }
             return out;
         } catch (Exception e) {
             // 与 attachThinking 同样的降级策略：注入失败不影响历史回看主流程。
@@ -102,6 +140,35 @@ public final class ToolCallHistory {
 
     /** 测试假仓库使用的固定会话 id。 */
     static final String TEST_CONVERSATION_ID = "conv-1";
+
+    /**
+     * 从注入条目读回 {@code createdAt} 的 {@link Instant}（Task 10 / #3 服务端 interleave 用）。
+     *
+     * <p>条目里的 {@code createdAt} 是 {@code r.createdAt().toString()}（UTC ISO-8601，
+     * {@link Instant#toString()} 的产物），{@link Instant#parse(CharSequence)} 可无损还原。
+     * 解析失败 / 字段缺失 / 非字符串 → 返回 null（调用方 nullsLast 落末尾，等价旧"追加末尾"，
+     * 绝不凭猜测插入位置）。
+     *
+     * <p><b>时区（R22 修订）</b>：{@code loom_tool_call_log.created_at} 是
+     * TIMESTAMP(9) WITH TIME ZONE，写入侧 {@code Timestamp.from(instant)} 已把它归一到
+     * {@link Instant}（绝对时刻，与时区无关）；chat_memory 主对手是 TIMESTAMP 无时区，
+     * 二者都转 Instant 后在同一时间轴比较，无 ±偏移错配。
+     */
+    static Instant createdAtOf(Map<String, Object> entry) {
+        if (entry == null) return null;
+        Object v = entry.get("createdAt");
+        if (v instanceof Instant instant) return instant;
+        if (v instanceof String s && !s.isBlank()) {
+            try {
+                return Instant.parse(s);
+            } catch (Exception e) {
+                log.debug("TOOL_CALL createdAt 解析失败，排到末尾: createdAt={}", s);
+                return null;
+            }
+        }
+        return null;
+    }
+
 
     private static Map<String, Object> toEntry(ToolCallLog r) {
         Map<String, Object> e = new LinkedHashMap<>();

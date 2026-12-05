@@ -12,7 +12,7 @@ package cn.wubo.spring.ai.loom.agent.model;
 public record SubTaskEvent(
         String subTaskId,
         String status,        // "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"
-        String prompt,        // 前 80 字
+        String prompt,        // 完整任务描述(2026-12-05 起不再截断到 80 字)
         long startedAt,       // epoch ms; 0 if not yet started
         long elapsedMs,       // 仅终态事件有效;启动时为 0
         String errorMessage   // 仅 FAILED 状态填

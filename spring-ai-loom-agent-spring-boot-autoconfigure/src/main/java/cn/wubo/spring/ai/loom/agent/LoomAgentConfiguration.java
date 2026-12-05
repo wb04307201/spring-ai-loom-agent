@@ -5,6 +5,7 @@ import cn.wubo.flex.schedule.core.ExecutionHistory;
 import cn.wubo.flex.schedule.core.FlexScheduledTaskRegistrar;
 import cn.wubo.spring.ai.loom.agent.chat.DefaultChat;
 import cn.wubo.spring.ai.loom.agent.chat.IChat;
+import cn.wubo.spring.ai.loom.agent.chat.LoomMemoryAdvisor;
 import cn.wubo.spring.ai.loom.agent.document.DefaultDocumentRead;
 import cn.wubo.spring.ai.loom.agent.document.DefaultFileDocument;
 import cn.wubo.spring.ai.loom.agent.document.IDocumentRead;
@@ -55,8 +56,8 @@ import lombok.Data;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
 import org.springframework.ai.chat.client.advisor.SimpleLoggerAdvisor;
+import org.springframework.ai.chat.client.advisor.api.MemoryAdvisor;
 import org.springframework.ai.chat.memory.ChatMemory;
 import org.springframework.ai.chat.memory.ChatMemoryRepository;
 import org.springframework.ai.chat.memory.MessageWindowChatMemory;
@@ -84,6 +85,7 @@ import org.springframework.core.io.ByteArrayResource;
 import org.springframework.core.io.ResourceLoader;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.ModelAndView;
@@ -178,11 +180,13 @@ public class LoomAgentConfiguration {
 
     /**
      * 删除会话时的资源清理：先杀掉该会话名下所有在飞子任务，再取消该会话名下所有定时任务，
-     * 最后由调用方软删 user_conversation 映射。
+     * 删除各审计/历史表行，最后由调用方软删 user_conversation 映射。
      * <p>
-     * 三个依赖都可缺省(subtask/schedule 功能可被关闭)，缺省时对应清理跳过。
+     * 四个依赖都可缺省(subtask/schedule/steering 功能可被关闭)，缺省时对应清理跳过。
      *
-     * @return {@code [subtasksKilled, schedulesCancelled, scheduleRowsDeleted]}
+     * @return {@code [subtasksKilled, schedulesCancelled, scheduleRowsDeleted,
+     *         scheduleExecRowsDeleted, subTaskHistoryRowsDeleted, subTaskDequeCleared,
+     *         steeringRowsDeleted]}
      */
     static int[] cleanupConversationResources(
             String conversationId,
@@ -191,7 +195,8 @@ public class LoomAgentConfiguration {
             cn.wubo.flex.schedule.core.FlexScheduledTaskService flexService,
             cn.wubo.spring.ai.loom.agent.schedule.ILoomScheduleTriggerRepository loomScheduleTriggerRepository,
             cn.wubo.spring.ai.loom.agent.schedule.ILoomScheduleExecutionRepository loomScheduleExecutionRepository,
-            cn.wubo.spring.ai.loom.agent.subtask.ILoomSubTaskHistoryRepository loomSubTaskHistoryRepository) {
+            cn.wubo.spring.ai.loom.agent.subtask.ILoomSubTaskHistoryRepository loomSubTaskHistoryRepository,
+            cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository loomChatSteeringRepository) {
         // 1. Stop active sub-tasks (cancels the running workers via the cancel hook).
         int subtasksKilled = registry != null ? registry.killAllByConversation(conversationId) : 0;
         // 2. Cancel every flex-schedule task bound to this conversation in the runtime.
@@ -222,8 +227,14 @@ public class LoomAgentConfiguration {
         int subTaskDequeCleared = (registry != null && username != null && conversationId != null)
                 ? registry.removeAllByConversation(username, conversationId)
                 : 0;
+        // R23(Task 10):steering 注入审计行随会话删除 —— 不留悬挂行。
+        // 归属仅 conversation_id 即可唯一定位(审计表无跨会话共享 id)。
+        int steeringRowsDeleted = (loomChatSteeringRepository != null && conversationId != null)
+                ? loomChatSteeringRepository.deleteByConversation(conversationId)
+                : 0;
         return new int[]{subtasksKilled, schedulesCancelled, scheduleRowsDeleted,
-                scheduleExecRowsDeleted, subTaskHistoryRowsDeleted, subTaskDequeCleared};
+                scheduleExecRowsDeleted, subTaskHistoryRowsDeleted, subTaskDequeCleared,
+                steeringRowsDeleted};
     }
 
     // ==================== Chat ====================
@@ -475,6 +486,9 @@ public class LoomAgentConfiguration {
                 properties.setAskuser(bound.getAskuser());
                 properties.setChat(bound.getChat());
                 properties.setRender(bound.getRender());
+                // loop:漏了这一行 ⇒ spring.ai.loom.agent.loop.* 覆盖被静默丢弃,
+                // 护栏恒为默认值(setHttp 同类缺陷的防线,见下面的 http 注释)
+                properties.setLoop(bound.getLoop());
                 // http:漏了这一行 ⇒ spring.ai.loom.agent.http.* 全部配置项失效
                 // (allowedDomains / timeoutMs / maxResponseSizeBytes / maxBatchConcurrency /
                 //  maxRequestBodyBytes / historyMaxEntriesPerSystem / enabled)。
@@ -505,10 +519,13 @@ public class LoomAgentConfiguration {
         }
 
         /**
-         * 库的 SQL 用 版本号（与业务的 区分），走 Spring Boot 默认 Flyway 实例
-         * （classpath:db/migration + flyway_schema_history）。这样库和业务模块都在 db/migration，
-         * 业务模块开发者按 Flyway 默认规则写 SQL 即可。
-         * 版本号字典序：< ，库 SQL 先建表 + admin，业务的 后 seed mcp / skill。
+         * 库迁移走 Spring Boot 默认 Flyway 实例（classpath:db/migration + flyway_schema_history）。
+         * 这样库和业务模块都在 db/migration，业务模块开发者按 Flyway 默认规则写 SQL 即可。
+         *
+         * <p>版本号约定（2026-12-05 起）：库层 V1.0 / V2.0 已随 v1.2.1 发布并冻结，之后的库层
+         * 增量只追加 V2.<n>（必须大于已发布最大版本）。业务 / 测试数据的版本号由使用方自管，
+         * 但必须大于库当前最大版本 —— Flyway 12.8.0 把"低于已应用最大版本"的待应用迁移判为
+         * Ignored（不执行；校验开着时启动直接失败）。
          */
         @Bean
         public org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer libraryFlywayCustomizer() {
@@ -528,14 +545,14 @@ public class LoomAgentConfiguration {
     // ==================== Storage ====================
 
     @Configuration
-    static class ChatConfiguration {
+    public static class ChatConfiguration {
 
         private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(ChatConfiguration.class);
 
         @ConditionalOnProperty(name = "spring.ai.chat.ui.init", havingValue = "true", matchIfMissing = true)
         @Bean
         public ChatClient chatClient(ChatModel chatModel,
-                                     @Qualifier("messageChatMemoryAdvisor") org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor messageChatMemoryAdvisor,
+                                     @Qualifier("messageChatMemoryAdvisor") org.springframework.ai.chat.client.advisor.api.MemoryAdvisor messageChatMemoryAdvisor,
                                      LoomAgentProperties properties) {
             ChatClient.Builder builder = ChatClient.builder(chatModel);
             if (properties.getDefaultSystem() != null) builder.defaultSystem(properties.getDefaultSystem());
@@ -546,7 +563,8 @@ public class LoomAgentConfiguration {
         }
 
         /**
-         * 暴露 {@link MessageChatMemoryAdvisor} 为独立 bean —— 之前只在
+         * 暴露 chat-memory advisor 为独立 bean（bean 名 {@code messageChatMemoryAdvisor}
+         * 保持不变 —— {@code @Qualifier} 与路由层按名注入处零改动）—— 之前只在
          * {@code ChatClient.Builder.defaultAdvisors(...)} 里 inline 构造,
          * 没有暴露,导致 {@code SubTaskConfiguration#defaultSubTaskExecutor} 通过
          * {@code ObjectProvider.getIfAvailable()} 拿到 null,在
@@ -556,7 +574,7 @@ public class LoomAgentConfiguration {
          * 子任务每次都被 fail,history 永远为空。
          *
          * <p>2026-09-30 (Issue #1 修复): 改用 Spring AI 2.0 自带的
-         * {@link MessageChatMemoryAdvisor}(默认 order = HIGHEST_PRECEDENCE + 200,
+         * {@code MessageChatMemoryAdvisor}(默认 order = HIGHEST_PRECEDENCE + 200,
          * < ToolCallingAdvisor 默认的 +300)。Spring AI 2.0 的 auto-register 逻辑
          * 会判定"上游有 MemoryAdvisor" → hasDownstreamMemoryAdvisor=false →
          * ToolCallingAdvisor 的 conversationHistoryEnabled=true,多轮 tool_use
@@ -565,14 +583,21 @@ public class LoomAgentConfiguration {
          * hasDownstreamMemoryAdvisor=true → ToolCallingAdvisor 关闭内部 history,
          * 中间轮次的 user 问句和 assistant tool_use 被丢,LLM hallucinated。
          *
-         * <p>Spring AI 1.x 时代 {@code MessageChatMemoryAdvisor.adviseStream()}
-         * 每个 chunk 都触发 after() 写 chat_memory(已修复,2.0 不再有此 bug)。
-         * 保留 {@code LastChunkMessageChatMemoryAdvisor.java} 文件但不再装配,
-         * 仅作回滚保险 — 如 2.0 默认实现仍写库重复,可即时切回。
+         * <p>2026-11-21 (spec D-1 agentic-loop-steering): 替换为 Loom 自有
+         * {@link LoomMemoryAdvisor} —— 上游 {@code MessageChatMemoryAdvisor} 是
+         * <b>final</b>,无法子类化接管 ASSISTANT 写入时机;loop advisor(Task 6/7)
+         * 需要逐外层迭代落 ASSISTANT 行,该 advisor 的 after() 检测到
+         * {@code StreamRunContext.perIterationMode} 即跳过聚合单写。
+         * <b>Issue1 两条不变式原样保留</b>:order = HIGHEST_PRECEDENCE + 200(上游)
+         * + implements MemoryAdvisor(auto-register 的 instanceof 探测),before()
+         * 去重读历史 + turn-initial USER 落库与上游逐语义一致;无 StreamRunContext
+         * 的路径(子任务 .call() / legacy)after() 仍单写聚合 ASSISTANT(A1)。
+         * 回归锁:{@code Issue1ChatMemoryAdvisorRegressionTest} +
+         * {@code LoomMemoryAdvisorTest}。
          */
         @Bean
-        public org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor messageChatMemoryAdvisor(org.springframework.ai.chat.memory.ChatMemory chatMemory) {
-            return org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor.builder(chatMemory).build();
+        public MemoryAdvisor messageChatMemoryAdvisor(ChatMemory chatMemory) {
+            return new LoomMemoryAdvisor(chatMemory);
         }
 
         @ConditionalOnMissingBean(IChat.class)
@@ -591,10 +616,24 @@ public class LoomAgentConfiguration {
                           LoomAgentProperties properties,
                           cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
                           cn.wubo.spring.ai.loom.agent.capability.CapabilityService capabilityService,
-                          cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService) {
+                          cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService,
+                          ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistryProvider,
+                          // Task 9(S4):steering 注入审计仓储 —— ObjectProvider 懒取,
+                          // bean 缺席(消费方未装配)= null = 审计关闭,注入路径零副作用。
+                          ObjectProvider<cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository> steeringAuditRepositoryProvider,
+                          // 2026-12-05:中间轮文本仓储 —— ObjectProvider 懒取,bean 缺席 = null
+                          // = 不落增量行(回放退化为只显示末轮文本),注入路径零副作用。
+                          ObjectProvider<cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository> chatRoundRepositoryProvider) {
             return new DefaultChat(chatClient, mcp, embedTools, userConversation, file,
                     skillStorage, knowledge, properties, toolCallLogRepository, capabilityService,
-                    chatUsageService);
+                    chatUsageService,
+                    // R15(spec 2026-11-21 Task 6):客户端级 ObservationRegistry → loop advisor
+                    // 的 ToolCallingManager。DefaultChatClientBuilder:105-106 auto-register 模板
+                    // 本就带 client registry;S1 逐请求挂载抑制它后必须显式补回,否则工具
+                    // Micrometer span 静默降级 NOOP(bean 缺席时与 Spring AI 默认一致)。
+                    observationRegistryProvider.getIfAvailable(() -> io.micrometer.observation.ObservationRegistry.NOOP),
+                    steeringAuditRepositoryProvider.getIfAvailable(),
+                    chatRoundRepositoryProvider.getIfAvailable());
         }
 
         // ============== ：loom_tool_call_log 仓储 ==============
@@ -603,6 +642,32 @@ public class LoomAgentConfiguration {
         public cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository defaultToolCallLogRepository(
                 org.springframework.jdbc.core.JdbcTemplate jdbcTemplate) {
             return new cn.wubo.spring.ai.loom.agent.tool.JdbcToolCallLogRepository(jdbcTemplate);
+        }
+
+        // ============== ：loom_chat_steering steering 注入审计仓储(Task 9 / S4) ==============
+        // schema 主路径是 V2.1 增量脚本;ensureSchema() 是幂等兜底(仿
+        // loomScheduleExecutionRepository 的装配风格),保证绕过 Flyway 的部署同样可写。
+        @Bean
+        @ConditionalOnMissingBean(cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository.class)
+        public cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository defaultLoomChatSteeringRepository(
+                org.springframework.jdbc.core.JdbcTemplate jdbcTemplate) {
+            cn.wubo.spring.ai.loom.agent.tool.JdbcLoomChatSteeringRepository repo =
+                    new cn.wubo.spring.ai.loom.agent.tool.JdbcLoomChatSteeringRepository(jdbcTemplate);
+            repo.ensureSchema();
+            return repo;
+        }
+
+        // ============== ：loom_chat_round 中间轮文本仓储(2026-12-05 回放与实时同构) ==============
+        // schema 主路径是 V2.1 增量脚本;ensureSchema() 是幂等兜底(仿 steering 审计仓储),
+        // 保证绕过 Flyway 的部署同样可写。
+        @Bean
+        @ConditionalOnMissingBean(cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository.class)
+        public cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository defaultLoomChatRoundRepository(
+                org.springframework.jdbc.core.JdbcTemplate jdbcTemplate) {
+            cn.wubo.spring.ai.loom.agent.chat.JdbcLoomChatRoundRepository repo =
+                    new cn.wubo.spring.ai.loom.agent.chat.JdbcLoomChatRoundRepository(jdbcTemplate);
+            repo.ensureSchema();
+            return repo;
         }
 
         @Slf4j
@@ -616,6 +681,11 @@ public class LoomAgentConfiguration {
             private final cn.wubo.spring.ai.loom.agent.stream.SseEmitterRegistry emitterRegistry;
             private final cn.wubo.spring.ai.loom.agent.askuser.AskUserRegistry askUserRegistry;
             private final cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService;
+            // Task 6(S3):StreamRunContext 的 MemoryWriter 绑定 —— 逐外层迭代 ASSISTANT 行
+            // 由 loop advisor 经此写入会话记忆(LoomMemoryAdvisor.after 据此跳过聚合单写)。
+            private final ChatMemory chatMemory;
+            // Task 7(S5):steer 端点归属校验(镜像 conversation GET 的 BUG-12a 所有权检查)。
+            private final cn.wubo.spring.ai.loom.agent.user.IUserConversation userConversation;
             // tool_call_log 唯一写入入口是 LoggingToolCallback — SseController 不再写
 
             @PostMapping(value = "/spring/ai/loom/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
@@ -623,13 +693,32 @@ public class LoomAgentConfiguration {
                 SseEmitter emitter = new SseEmitter(0L);
 
                 String username = UserContextHolder.getCurrentUser();
-                final String conversationId = chatRecord.conversationId();
+                // Task 6:客户端未传 conversationId 时在此解析(DefaultChat 内部原本也会
+                // 兜底生成 —— 提前到 lambda 层生成一次,让 registry key、reasoning 落库、
+                // MemoryWriter 与 advisor context 用【同一个】id;否则 ctx 绑定 id 与
+                // 记忆写入 id 会分裂)。
+                String requestedConversationId = chatRecord.conversationId();
+                final boolean clientOmittedConversationId =
+                        requestedConversationId == null || requestedConversationId.isBlank();
+                final String conversationId = clientOmittedConversationId
+                        ? java.util.UUID.randomUUID().toString()
+                        : requestedConversationId;
+                final ChatRequestRecord effectiveRecord = clientOmittedConversationId
+                        ? new ChatRequestRecord(chatRecord.message(), conversationId,
+                                chatRecord.mcps(), chatRecord.enabledKnowledgeIds(),
+                                chatRecord.fileIds(), chatRecord.selectedSkillName(),
+                                chatRecord.enabledToolGroups())
+                        : chatRecord;
 
                 // 注册到 registry：disposable 暂存 wrapper
                 final java.util.concurrent.atomic.AtomicReference<reactor.core.Disposable> subRef = new java.util.concurrent.atomic.AtomicReference<>();
                 final java.util.concurrent.atomic.AtomicBoolean disposeRequested =
                         new java.util.concurrent.atomic.AtomicBoolean(false);
-                emitterRegistry.register(username, conversationId, emitter,
+                // R10(spec 2026-11-21 Task 6):必须用 register() 的【返回引用】做身份感知
+                // autoCleanup 与 inbox 绑定 —— 禁止 register 后 get 取回(put↔get 窗口里
+                // 新 run 覆盖注册会让旧流拿错 Entry,#6 竞态复活)。
+                final cn.wubo.spring.ai.loom.agent.stream.SseEmitterRegistry.Entry entry =
+                        emitterRegistry.register(username, conversationId, emitter,
                         new reactor.core.Disposable() {
                             @Override
                             public void dispose() {
@@ -651,24 +740,103 @@ public class LoomAgentConfiguration {
                             askUserRegistry.cancelAll(username, conversationId);
                         });
 
+                // ============ Task 6(spec 2026-11-21):StreamRunContext 接线 ============
+                // 一条 SSE run 一个 ctx:steering inbox(来自 registry Entry)、逐迭代 ASSISTANT
+                // 落库(MemoryWriter→ChatMemory)、逐迭代 reasoning 落库(saveReasoning)、
+                // steerAck/iteration SSE 帧发射器、stop 信号。经 request attribute 传给
+                // DefaultChat.stream → advisor param → 循环 advisor / LoomMemoryAdvisor(R14)。
+                final cn.wubo.spring.ai.loom.agent.chat.StreamRunContext runContext =
+                        new cn.wubo.spring.ai.loom.agent.chat.StreamRunContext(
+                                entry.inbox(),
+                                new cn.wubo.spring.ai.loom.agent.chat.MemoryWriter() {
+                                    @Override
+                                    public void writeUser(org.springframework.ai.chat.messages.Message m) {
+                                        addMessageToMemory(m, "USER");
+                                    }
+
+                                    @Override
+                                    public void writeAssistant(org.springframework.ai.chat.messages.Message m) {
+                                        addMessageToMemory(m, "ASSISTANT");
+                                    }
+
+                                    private void addMessageToMemory(org.springframework.ai.chat.messages.Message m, String role) {
+                                        try {
+                                            chatMemory.add(conversationId, m);
+                                        } catch (Exception e) {
+                                            // 写失败降级日志,不打断主流(MemoryWriter 契约)
+                                            log.warn("逐迭代 {} 记忆落库失败: conv={} err={}", role, conversationId, e.getMessage());
+                                        }
+                                    }
+                                },
+                                text -> {
+                                    try {
+                                        chatUsageService.saveReasoning(conversationId, text);
+                                        log.info(" saveReasoning OK: conv={} len={}", conversationId, text.length());
+                                    } catch (Exception e) {
+                                        log.warn("saveReasoning 失败: {}", e.getMessage());
+                                    }
+                                },
+                                messageId -> {
+                                    try {
+                                        entry.emitter().send(new ChatResponseRecord(new SteerAck(messageId)), MediaType.APPLICATION_JSON);
+                                    } catch (Exception e) {
+                                        log.warn("steerAck 帧发送失败: conv={} err={}", conversationId, e.getMessage());
+                                    }
+                                },
+                                index -> {
+                                    try {
+                                        entry.emitter().send(new ChatResponseRecord(new IterationEvent(index)), MediaType.APPLICATION_JSON);
+                                    } catch (Exception e) {
+                                        log.warn("iteration 帧发送失败: conv={} err={}", conversationId, e.getMessage());
+                                    }
+                                },
+                                // R16(a)(Task 7):stop 信号只看 disposeRequested —— 旧绑定
+                                // entry.disposable().isDisposed() 在订阅建立前(subRef==null)
+                                // 恒 true,会让循环边界误判"已停止"。disposeRequested 由
+                                // stop/断连的 dispose 显式置位,订阅前恒 false,语义精确。
+                                disposeRequested::get,
+                                // Task 7(R11/A2):护栏触顶/stop 收口时残留 steering 的
+                                // "未注入"可见终态帧(steerAck NOT_INJECTED),前端灰态标
+                                // "未发送(已停止)"。与上方 INJECTED 转正帧分两条通道。
+                                messageId -> {
+                                    try {
+                                        entry.emitter().send(new ChatResponseRecord(
+                                                new SteerAck(messageId, SteerAck.STATUS_NOT_INJECTED)), MediaType.APPLICATION_JSON);
+                                    } catch (Exception e) {
+                                        log.warn("steering 终态帧发送失败: conv={} err={}", conversationId, e.getMessage());
+                                    }
+                                });
+                request.setAttribute(cn.wubo.spring.ai.loom.agent.chat.StreamRunContext.CONTEXT_KEY, runContext);
+
                 // 注册 lifecycle 自动清理
                 // #1 AskUser(spec D7 扩展): 非 stop 的流终止路径同样释放挂起提问 ——
                 // autoCleanup 不走 onStop,超时/断连/异常若不清,工具线程会阻塞满 timeout。
+                // R10:改用返回 Entry 引用的身份感知重载(新 run 覆盖注册后旧流清理不误删新 Entry)。
+                // Task 7(S5/A8):断连/超时/异常必须 dispose 订阅 —— 否则刷新页面后后端 run
+                // 继续 orphan 跑,持续写 memory/usage(不可接受)。dispose 经 wrapper 置
+                // disposeRequested(循环边界 isStopped 据此收敛)+ 取消 reactor 订阅。
+                // inbox 永久收口 + 残留可见终态(R11/A2,尽力发送,断连时 emitter 已关则降级日志)。
                 emitter.onTimeout(() -> {
                     log.debug("SSE 链接超时: user={} conv={}", username, conversationId);
                     askUserRegistry.cancelAll(username, conversationId);
-                    emitterRegistry.autoCleanup(username, conversationId);
+                    entry.disposable().dispose();
+                    emitterRegistry.terminateInbox(entry);
+                    emitterRegistry.autoCleanup(username, conversationId, entry);
                     emitter.complete();
                 });
                 emitter.onCompletion(() -> {
                     log.debug("SSE 链接完成: user={} conv={}", username, conversationId);
                     askUserRegistry.cancelAll(username, conversationId);
-                    emitterRegistry.autoCleanup(username, conversationId);
+                    entry.disposable().dispose();
+                    emitterRegistry.terminateInbox(entry);
+                    emitterRegistry.autoCleanup(username, conversationId, entry);
                 });
                 emitter.onError(e -> {
                     log.debug("SSE 链接错误: user={} conv={} err={}", username, conversationId, e.getMessage());
                     askUserRegistry.cancelAll(username, conversationId);
-                    emitterRegistry.autoCleanup(username, conversationId);
+                    entry.disposable().dispose();
+                    emitterRegistry.terminateInbox(entry);
+                    emitterRegistry.autoCleanup(username, conversationId, entry);
                 });
                 CompletableFuture.runAsync(() -> {
                     // ：让 ToolCallLogObservationHandler 拿到 conversationId / username
@@ -676,7 +844,7 @@ public class LoomAgentConfiguration {
                     // clear 之后才调 tool。下一个 chat 会覆盖 LATEST，不会内存泄漏）
                     cn.wubo.spring.ai.loom.agent.tool.ToolCallContextHolder.set(conversationId, username);
                     try {
-                        Flux<ChatResponse> chatResponseFlux = chat.stream(chatRecord, username, request);
+                        Flux<ChatResponse> chatResponseFlux = chat.stream(effectiveRecord, username, request);
 
                         // 2026-10-01 (thinking-stream A 方案 fix):Spring AI OpenAI SDK 把 reasoningContent
                         // 累加成「全量文本」emit per chunk(每帧 metadata.reasoningContent 是「截至目前
@@ -688,8 +856,9 @@ public class LoomAgentConfiguration {
                         // content 文本同 cumulative(chatResponse.getResult().getOutput().getText() 也是累加),
                         // 但 **content 必须保持原样发** — 同一会话多消息的 chat 历史/前端渲染状态机依赖
                         // "text 是全量"语义,改成 delta 会破坏 ChatMemory 持久化与未来历史回放。
-                        final StringBuilder reasoningAccum = new StringBuilder();
-                        final java.util.concurrent.atomic.AtomicInteger lastReasoningLen = new java.util.concurrent.atomic.AtomicInteger(0);
+                        //
+                        // Task 6(S3):delta 状态(lastReasoningLen)+ 缓冲(reasoningBuffer)移入
+                        // StreamRunContext —— 迭代边界复位由 loop advisor 负责,lambda 只读写 ctx。
 
                         reactor.core.Disposable subscription = chatResponseFlux
                                 .filter(chatResponse -> chatResponse.getResult() != null)
@@ -699,39 +868,46 @@ public class LoomAgentConfiguration {
                                         Object rcObj = chatResponse.getResult().getOutput().getMetadata().get("reasoningContent");
                                         String fullReasoning = rcObj instanceof String s ? s : null;
                                         // 算 delta:cumulative 减上次长度,得到本帧新增片段。
-                                        // 不常见边界:length 倒退(理论上不该发生,容错按 "" 处理)
+                                        // 不常见边界:length 倒退(理论上不该发生,容错按全量重发处理)
                                         String reasoningDelta = null;
                                         if (fullReasoning != null && !fullReasoning.isEmpty()) {
-                                            int last = lastReasoningLen.get();
+                                            int last = runContext.getLastReasoningLen();
                                             if (fullReasoning.length() > last) {
                                                 reasoningDelta = fullReasoning.substring(last);
-                                                lastReasoningLen.set(fullReasoning.length());
+                                                runContext.setLastReasoningLen(fullReasoning.length());
                                             } else if (fullReasoning.length() < last) {
                                                 // Provider 重启 / 流跨回合复用 → 整体重发,不 delta,前端会再次 append
                                                 // (虽然不完美但不该发生,记录日志便于排查)
                                                 log.warn(" stream reasoning length shrunk: {} -> {}", last, fullReasoning.length());
                                                 reasoningDelta = fullReasoning;
-                                                lastReasoningLen.set(fullReasoning.length());
+                                                runContext.setLastReasoningLen(fullReasoning.length());
                                             } else {
                                                 // 长度未变(thinking 已完成,provider 仍发同长度帧)→ 空 delta
                                                 reasoningDelta = "";
                                             }
-                                            reasoningAccum.append(reasoningDelta);
+                                            // 缓冲进入 ctx:loop advisor 迭代收口时 flushReasoning 落库
+                                            runContext.appendReasoning(reasoningDelta);
                                         }
                                         log.info(" stream NEXT: conv={} textLen={} reasoningAccumLen={} reasoningDeltaLen={}",
                                                 conversationId,
                                                 text == null ? 0 : text.length(),
-                                                reasoningAccum.length(),
+                                                runContext.reasoningBufferLength(),
                                                 reasoningDelta == null ? -1 : reasoningDelta.length());
                                         emitter.send(new ChatResponseRecord(text, reasoningDelta), MediaType.APPLICATION_JSON);
-                                        // ：每条 ChatResponse 携带有效 usage 时写一行到 loom_chat_usage
-                                        // (假设从 chat_memory 反推 JSON 在新版 Spring AI 失效，故改显式记录)
+                                        // usage 落库主链是 ChatUsageRecordingAdvisor(order=100,聚合
+                                        // 响应逐轮 record)。此处保留旧探针仅作降级兜底:原始 chunk 流
+                                        // 的 usage 通常恒为 DefaultUsage(0,0,0),record() 三项全 0 直接
+                                        // return ⇒ 无双计;若 advisor 被消费者替换仍不丢用量(S3)。
                                         var chatMeta = chatResponse.getMetadata();
                                         if (chatMeta != null && chatMeta.getUsage() != null) {
                                             var u = chatMeta.getUsage();
-                                            chatUsageService.record(
-                                                    conversationId, username,
-                                                    u.getPromptTokens(), u.getCompletionTokens(), u.getTotalTokens());
+                                            if ((u.getPromptTokens() == null ? 0 : u.getPromptTokens()) > 0
+                                                    || (u.getCompletionTokens() == null ? 0 : u.getCompletionTokens()) > 0
+                                                    || (u.getTotalTokens() == null ? 0 : u.getTotalTokens()) > 0) {
+                                                chatUsageService.record(
+                                                        conversationId, username,
+                                                        u.getPromptTokens(), u.getCompletionTokens(), u.getTotalTokens());
+                                            }
                                         }
                                         // tool_call_log 唯一入口是 LoggingToolCallback.call()。
                                         // 之前 SseController 在 stream chunk 里提前抓 chatResponse.getResult().getOutput().getToolCalls()
@@ -744,18 +920,17 @@ public class LoomAgentConfiguration {
                                     log.warn(" stream ERROR: conv={} err={}", conversationId, err.getMessage());
                                     emitter.completeWithError(err);
                                 }, () -> {
-                                    log.info(" stream COMPLETE: conv={} reasoningAccumLen={}", conversationId, reasoningAccum.length());
-                                    // ：流完整结束时把 AI 思考落库
-                                    String r = reasoningAccum.toString();
-                                    if (!r.isBlank()) {
-                                        try {
-                                            chatUsageService.saveReasoning(conversationId, r);
-                                            log.info(" saveReasoning OK: conv={} len={}", conversationId, r.length());
-                                        } catch (Exception e) {
-                                            log.warn("saveReasoning 失败: {}", e.getMessage());
-                                        }
-                                    }
-                                    emitterRegistry.autoCleanup(username, conversationId);
+                                    log.info(" stream COMPLETE: conv={} reasoningAccumLen={}", conversationId, runContext.reasoningBufferLength());
+                                    // Task 6(S3):reasoning 不再整条流单 flush —— 逐外层迭代由
+                                    // loop advisor doFinalizeLoop* flushReasoning 落库。此处仅兜底
+                                    // 冲刷残量(loop 未跑完/未 mark 的异常路径);正常单迭代时缓冲
+                                    // 已被迭代收口 drain,二次 flush 为空 ⇒ 落库行数与改造前一致(A1)。
+                                    runContext.flushReasoning();
+                                    // Task 7(R11/A2)兜底:正常完成时 loop advisor 收口已 drain inbox
+                                    // (残留为空);但自定义 IChat/无 loop 路径 inbox 未收口,此处永久
+                                    // 收口 + 残留终帧(在 complete() 前发,emitter 尚开)。空残留零帧(A1)。
+                                    emitterRegistry.terminateInbox(entry);
+                                    emitterRegistry.autoCleanup(username, conversationId, entry);
                                     emitter.complete();
                                 });
                         subRef.set(subscription);
@@ -778,6 +953,97 @@ public class LoomAgentConfiguration {
                 String username = UserContextHolder.getCurrentUser();
                 boolean stopped = emitterRegistry.stop(username, conversationId);
                 return java.util.Map.of("stopped", stopped, "conversationId", conversationId);
+            }
+
+            /**
+             * steering 插话端点(Task 7,spec 2026-11-21 §5.2):运行中用户追加输入,入队
+             * 本会话活跃 run 的 steering inbox,由 loop advisor 在下一迭代边界注入(A4)。
+             *
+             * <p>守卫:归属校验(镜像 conversation GET 的 BUG-12a 所有权检查,跨用户 403)+
+             * 文本 8KB 上限(超限 400)+ inbox 深度上限 20(满 429,Review Focus 5)。
+             * 响应:{@code {queued:true, messageId}}(已排队,必被 drain 读走)/
+             * {@code {queued:false}}(无活跃 run 或正在收口 → 前端回退普通 chat.send,G2)。
+             * messageId 服务端 UUID 生成,与灰态气泡一一对应,ack/终帧据此回显。
+             */
+            @PostMapping(value = "/spring/ai/loom/stream/{conversationId}/steer")
+            public ResponseEntity<java.util.Map<String, Object>> steer(
+                    @PathVariable("conversationId") String conversationId,
+                    @RequestBody(required = false) java.util.Map<String, Object> body) {
+                String username = UserContextHolder.getCurrentUser();
+                // 归属校验:会话必须属于当前用户(镜像 stop/GET conversation 的所有权语义)。
+                boolean owned = username != null && userConversation.exists(
+                        new cn.wubo.spring.ai.loom.agent.model.UserConversationRecord(username, conversationId));
+                if (!owned) {
+                    log.warn("拒绝跨用户 steering: caller={}, conv={}", username, conversationId);
+                    return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                            .body(java.util.Map.of("error", "forbidden", "code", 403));
+                }
+                Object messageObj = body == null ? null : body.get("message");
+                String message = messageObj instanceof String s ? s : null;
+                if (message == null || message.isBlank()) {
+                    return ResponseEntity.badRequest().body(java.util.Map.of("error", "message 不能为空"));
+                }
+                // 8KB 上限按 UTF-8 字节计(emoji 多字节,真 8KB;Review Focus 5 不 OOM)。
+                if (message.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 8192) {
+                    return ResponseEntity.badRequest().body(java.util.Map.of("error", "消息超过 8KB 上限"));
+                }
+                cn.wubo.spring.ai.loom.agent.stream.SseEmitterRegistry.Entry entry =
+                        emitterRegistry.get(username, conversationId);
+                if (entry == null || entry.inbox().isClosing()) {
+                    // 无活跃 run / 正在收口 → queued:false,前端回退普通发送(G2 收尾竞态可见拒绝)
+                    return ResponseEntity.ok(java.util.Map.of("queued", false));
+                }
+                if (entry.inbox().depth() >= cn.wubo.spring.ai.loom.agent.chat.SteeringInbox.MAX_DEPTH) {
+                    return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                            .body(java.util.Map.of("error", "补充消息过多,请等待 AI 处理", "code", 429));
+                }
+                String messageId = java.util.UUID.randomUUID().toString();
+                boolean queued = emitterRegistry.steer(username, conversationId, messageId, message);
+                if (queued) {
+                    return ResponseEntity.ok(java.util.Map.of("queued", true, "messageId", messageId));
+                }
+                // offer 竞态被拒(收口/深度瞬时满)→ queued:false,前端回退(A2 拒绝即可见)
+                return ResponseEntity.ok(java.util.Map.of("queued", false));
+            }
+
+            /**
+             * steering 排队消息撤回端点(Task 2,spec 2026-11-24 G1/G3):
+             * {@code DELETE /spring/ai/loom/stream/{conversationId}/steer/{messageId}}。
+             *
+             * <p>守卫:归属校验逐字镜像 {@code steer}(R33 归属先于一切,跨用户 403)。
+             * reason 契约由本端点预检派生(registry 保持纯布尔委托):
+             * {@code {retracted:true}} = 原子移除成功,消息绝不进模型;
+             * {@code {retracted:false, reason:"no_active_run"}} = 无活跃流或 inbox 已永久终止
+             * (stop/断连/登出);{@code {retracted:false, reason:"not_in_queue"}} = 未知 id 或
+             * 已被 drain 注入/收口(线性化点在 inbox,与 drain 的 poll 互斥,恰一方赢 —— 撤回
+             * 输即走既有可见终态,前端据此还原灰态气泡)。closing 但未 terminated 不占
+             * no_active_run 分支:收口时队列已被 drain 清空,自然落 not_in_queue。
+             */
+            @DeleteMapping(value = "/spring/ai/loom/stream/{conversationId}/steer/{messageId}")
+            public ResponseEntity<java.util.Map<String, Object>> retractSteer(
+                    @PathVariable("conversationId") String conversationId,
+                    @PathVariable("messageId") String messageId) {
+                String username = UserContextHolder.getCurrentUser();
+                // 归属校验:会话必须属于当前用户(逐字镜像 steer,R33 先于一切)
+                boolean owned = username != null && userConversation.exists(
+                        new cn.wubo.spring.ai.loom.agent.model.UserConversationRecord(username, conversationId));
+                if (!owned) {
+                    log.warn("拒绝跨用户 steering 撤回: caller={}, conv={}", username, conversationId);
+                    return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                            .body(java.util.Map.of("error", "forbidden", "code", 403));
+                }
+                cn.wubo.spring.ai.loom.agent.stream.SseEmitterRegistry.Entry entry =
+                        emitterRegistry.get(username, conversationId);
+                if (entry == null || entry.inbox().isTerminated()) {
+                    // 无活跃 run / 已永久终止(stop)→ 无可撤回对象
+                    return ResponseEntity.ok(java.util.Map.of("retracted", false, "reason", "no_active_run"));
+                }
+                boolean retracted = emitterRegistry.retract(username, conversationId, messageId);
+                if (retracted) {
+                    return ResponseEntity.ok(java.util.Map.of("retracted", true));
+                }
+                // 不在队列:未知 id / 已被 drain 注入 / terminate↔retract 竞态 drain 赢
+                return ResponseEntity.ok(java.util.Map.of("retracted", false, "reason", "not_in_queue"));
             }
 
             /**
@@ -2024,6 +2290,28 @@ public class LoomAgentConfiguration {
                     return ServerResponse.badRequest().body(Map.of("error", "invalid answer"));
                 }
                 Object answer = body == null ? null : body.get("answer");
+                // Task 8(D-2):可选 mode 字段 —— "DISMISS"(「聊聊这个」,无需 answer 文本)
+                // / 缺省或 "ANSWER"(现有逻辑逐字节不变,A1)/ 其他 → 400。
+                Object rawMode = body == null ? null : body.get("mode");
+                if (rawMode != null && !(rawMode instanceof String)) {
+                    return ServerResponse.badRequest().body(Map.of("error", "invalid mode"));
+                }
+                String mode = rawMode == null || ((String) rawMode).isBlank()
+                        ? "ANSWER" : ((String) rawMode).trim().toUpperCase(java.util.Locale.ROOT);
+                if (mode.equals("DISMISS")) {
+                    // 哨兵经 answer(qid,user,DISMISS_SENTINEL) 注入 —— 与选项提交同一条
+                    // complete CAS 通道,竞态(超时/取消/重复点击)先到先得,后到 404。
+                    boolean dismissed = askUserRegistry.answer(qid, user,
+                            cn.wubo.spring.ai.loom.agent.askuser.AskUserRegistry.DISMISS_SENTINEL);
+                    if (!dismissed) {
+                        return ServerResponse.status(org.springframework.http.HttpStatus.NOT_FOUND)
+                                .body(Map.of("error", "not found"));
+                    }
+                    return ServerResponse.ok().body(Map.of("ok", true));
+                }
+                if (!mode.equals("ANSWER")) {
+                    return ServerResponse.badRequest().body(Map.of("error", "invalid mode"));
+                }
                 String answerText;
                 if (answer instanceof java.util.List<?> list) {
                     answerText = list.stream()
@@ -2463,11 +2751,14 @@ public class LoomAgentConfiguration {
                 IUserConversation userConversation,
                 cn.wubo.spring.ai.loom.agent.chat.ChatReasoningHistory chatReasoningHistory,
                 cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
+                org.springframework.jdbc.core.JdbcTemplate jdbcTemplate,
                 ObjectProvider<cn.wubo.spring.ai.loom.agent.subtask.SubTaskRegistry> subTaskRegistry,
                 ObjectProvider<cn.wubo.flex.schedule.core.FlexScheduledTaskService> flexService,
                 ObjectProvider<cn.wubo.spring.ai.loom.agent.schedule.ILoomScheduleTriggerRepository> loomScheduleTriggerRepository,
                 ObjectProvider<cn.wubo.spring.ai.loom.agent.schedule.ILoomScheduleExecutionRepository> loomScheduleExecutionRepository,
-                ObjectProvider<cn.wubo.spring.ai.loom.agent.subtask.ILoomSubTaskHistoryRepository> loomSubTaskHistoryRepository) {
+                ObjectProvider<cn.wubo.spring.ai.loom.agent.subtask.ILoomSubTaskHistoryRepository> loomSubTaskHistoryRepository,
+                ObjectProvider<cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository> loomChatSteeringRepository,
+                ObjectProvider<cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository> loomChatRoundRepository) {
             RouterFunctions.Builder builder = RouterFunctions.route();
             builder.GET("spring/ai/loom/conversation", request -> ServerResponse.ok().body(userConversation.getList()));
             builder.POST("spring/ai/loom/user-conversations", request -> {
@@ -2524,33 +2815,67 @@ public class LoomAgentConfiguration {
                 // 前端历史视图填充思考折叠区(无 reasoning 时原样返回,零契约破坏)
                 var withThinking = chatReasoningHistory.attachThinking(
                         conversationId, chatMemoryRepository.findByConversationId(conversationId));
-                // 工具调用注入:SPRING_AI_CHAT_MEMORY 无 metadata 列,工具调用不在其中,
-                // 故从 loom_tool_call_log 读出后作为**独立条目**(messageType=TOOL_CALL)
-                // 追加到列表末尾。前端按 createdAt 与消息合并排序渲染,
-                // 使 askUser 卡片 / 子任务 chip 在历史回看时不再消失。
-                //
-                // 用 List<Object> 承载两种形态:Message(既有消息) 与 Map(工具调用条目)。
-                // Jackson 按各自实际类型序列化,Message 仍是 {media,messageType,metadata,text},
-                // 工具条目是 {messageType:TOOL_CALL,toolName,arguments,result,...}。
-                var out = new java.util.ArrayList<Object>(withThinking);
-                out.addAll(cn.wubo.spring.ai.loom.agent.chat.ToolCallHistory.inject(
-                        conversationId, toolCallLogRepository));
-                return ServerResponse.ok().body(out);
+                // Task 10 / #3(取代旧"追加末尾"形状):TOOL_CALL 条目不再 addAll 到末尾 ——
+                // ChatHistoryAssembler 给 Message 条目附 additive 顶层 timestamp(JDBC 按
+                // sequence_id 取 spring_ai_chat_memory 行时间戳,仿 attachThinking 先例;
+                // 失败逐条降级消息 metadata 里 JdbcChatMemoryRepository 回读的行时间戳),
+                // 再与 TOOL_CALL 条目按 Instant 时间轴稳定归并(同刻消息在前 = 无工具/
+                // 单迭代会话输出顺序与改造前逐条一致 A1;ts 取不到落末尾=旧行为),
+                // renderMessages 顺序遍历即把每个工具挂进正确气泡(Task 14 前端对接)。
+                // 主界面回放只注入 askUser 与子任务工具(通用工具实时不显示,回放保持一致)。
+                var toolEntries = cn.wubo.spring.ai.loom.agent.chat.ToolCallHistory.inject(
+                        conversationId, toolCallLogRepository);
+                // 子任务 chip 数据:本会话的子任务记录挂到 startSubTask(s) 条目的 subTasks 字段。
+                // 仓储 bean 缺席(消费方未装配)→ 跳过,前端不渲染无记录的子任务条目。
+                var subTaskHistoryRepo = loomSubTaskHistoryRepository.getIfAvailable();
+                if (subTaskHistoryRepo != null) {
+                    cn.wubo.spring.ai.loom.agent.chat.SubTaskHistory.attach(toolEntries,
+                            subTaskHistoryRepo.findByUsernameAndConversation(username, conversationId, 0));
+                }
+                // 中间轮文本(2026-12-05):带 tool_calls 的轮文本 chat memory 装不下,由
+                // loom_chat_round 旁路存;按 ASSISTANT 行时间戳等值拼回条目正文之前(无分隔符)。
+                // 仓储 bean 缺席 → 空列表,输出与改造前逐条一致。
+                var chatRoundRepo = loomChatRoundRepository.getIfAvailable();
+                var roundRows = chatRoundRepo == null
+                        ? java.util.List.<cn.wubo.spring.ai.loom.agent.model.ChatRoundRow>of()
+                        : chatRoundRepo.findByConversationId(conversationId);
+                return ServerResponse.ok().body(cn.wubo.spring.ai.loom.agent.chat.ChatHistoryAssembler.assemble(
+                        jdbcTemplate, conversationId, withThinking, toolEntries, roundRows));
             });
             builder.DELETE("spring/ai/loom/conversation/{conversationId}", request -> {
                 String conversationId = request.pathVariable("conversationId");
                 String username = UserContextHolder.getCurrentUser();
+                // R33 归属校验(镜像 GET/steer 的 BUG-12a 所有权检查):cleanupConversationResources 里
+                // registry.killAllByConversation + loomChatSteeringRepository.deleteByConversation
+                // 只按 conversation_id 匹配(审计表无 username 复核、内存 registry 同理)⇒ 不先校验归属,
+                // 任何登录用户知道他人 conv UUID 即可杀其子任务 + 删其 steering 审计行(跨用户破坏,
+                // R23 扩大了本缺口)。userConversation.deleteById 虽 username-scoped,亦须在守卫之后。
+                boolean owned = userConversation.exists(new cn.wubo.spring.ai.loom.agent.model.UserConversationRecord(
+                        username, conversationId));
+                if (!owned) {
+                    log.warn("拒绝跨用户删除对话: caller={}, conv={}", username, conversationId);
+                    // 结构化 403(与 PATCH rename 同形状,前端可区分跨用户拒绝与网络故障;
+                    // GET 用 403+空列表是因成功形状即列表,DELETE 成功形状是 true,不适用同形降级)
+                    return ServerResponse.status(HttpStatus.FORBIDDEN).body(
+                            java.util.Map.of("error", "forbidden", "code", 403));
+                }
                 // 先停子任务 + 取消定时任务 + 删除持久化行，再软删会话映射
                 int[] cleaned = cleanupConversationResources(conversationId, username,
                         subTaskRegistry.getIfAvailable(),
                         flexService.getIfAvailable(),
                         loomScheduleTriggerRepository.getIfAvailable(),
                         loomScheduleExecutionRepository.getIfAvailable(),
-                        loomSubTaskHistoryRepository.getIfAvailable());
+                        loomSubTaskHistoryRepository.getIfAvailable(),
+                        loomChatSteeringRepository.getIfAvailable());
+                // 中间轮文本随会话删除(归属已在上方校验;本表仅按 conversation_id 定位)
+                var chatRoundRepo = loomChatRoundRepository.getIfAvailable();
+                int roundRowsDeleted = chatRoundRepo == null ? 0 : chatRoundRepo.deleteByConversation(conversationId);
                 userConversation.deleteById(conversationId);
                 log.info("会话删除清理: conv={}, user={}, subtasks={}, schedules={}, scheduleRowsDeleted={}, " +
-                                "scheduleExecRowsDeleted={}, subTaskHistoryRowsDeleted={}, subTaskDequeCleared={}",
-                        conversationId, username, cleaned[0], cleaned[1], cleaned[2], cleaned[3], cleaned[4], cleaned[5]);
+                                "scheduleExecRowsDeleted={}, subTaskHistoryRowsDeleted={}, subTaskDequeCleared={}, " +
+                                "steeringRowsDeleted={}, roundRowsDeleted={}",
+                        conversationId, username, cleaned[0], cleaned[1], cleaned[2], cleaned[3], cleaned[4],
+                        cleaned[5], cleaned[6], roundRowsDeleted);
                 return ServerResponse.ok().body(true);
             });
 

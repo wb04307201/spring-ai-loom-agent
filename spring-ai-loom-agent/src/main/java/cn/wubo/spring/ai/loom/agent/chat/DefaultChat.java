@@ -52,6 +52,30 @@ public class DefaultChat implements IChat {
  private final CapabilityService capabilityService;
  /** token 用量落库服务 —— 由 ChatUsageRecordingAdvisor 在流终止时调用。 */
  private final cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService;
+ /**
+  * 客户端级 ObservationRegistry(spec 2026-11-21 Task 6 / R15):Spring AI 2.0.2 的
+  * {@code DefaultChatClientBuilder} 在无显式模板时,auto-register 的默认 ToolCallingAdvisor
+  * 拿的是 {@code ToolCallingManager.builder().observationRegistry(clientRegistry).build()}。
+  * 主链改用逐请求 {@code LoomAgenticLoopAdvisor.builder().build()}(S1 抑制 auto-register)后,
+  * 该模板随之失效 —— builder 默认 manager 绑 ObservationRegistry.NOOP,工具 Micrometer span
+  * 静默降级。故这里显式把 bean 注入 loop advisor 的 ToolCallingManager,保持观测不降级。
+  * 缺省(旧 11-arg 构造 / bean 缺席)与 Spring AI 默认一致 = NOOP。
+  */
+ private final io.micrometer.observation.ObservationRegistry observationRegistry;
+ /**
+  * steering 注入审计仓储(spec 2026-11-21 Task 9 / S4,表 loom_chat_steering)。
+  * 逐请求经 {@code LoomAgenticLoopAdvisor.builder().steeringAudit(repo, convId, username)}
+  * 传入 loop advisor —— advisor 本身 per-request new,归属信息天然逐请求绑定。
+  * null(旧直连构造 / 未装配 bean)= 审计关闭,注入路径零副作用。
+  */
+ private final cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository steeringAuditRepository;
+ /**
+  * 中间轮文本仓储(2026-12-05 回放与实时同构,表 loom_chat_round)。逐请求经
+  * {@code LoomAgenticLoopAdvisor.builder().roundTexts(repo, conversationId)} 传入 ——
+  * 带 tool_calls 的模型轮文本 chat memory 装不下,旁路存这张表,回放拼回 ASSISTANT 正文之前。
+  * null(旧直连构造 / 未装配 bean)= 不落增量行,回放退化为只显示末轮文本。
+  */
+ private final cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository chatRoundRepository;
 
  public DefaultChat(ChatClient chatClient, IMcp mcp, List<IEmbedTool> embedTools,
                     IUserConversation userConversation, IFile file,
@@ -60,6 +84,47 @@ public class DefaultChat implements IChat {
                     cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
                     CapabilityService capabilityService,
                     cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService) {
+  this(chatClient, mcp, embedTools, userConversation, file, skillStorage, knowledge, properties,
+          toolCallLogRepository, capabilityService, chatUsageService,
+          io.micrometer.observation.ObservationRegistry.NOOP, null);
+ }
+
+ public DefaultChat(ChatClient chatClient, IMcp mcp, List<IEmbedTool> embedTools,
+                    IUserConversation userConversation, IFile file,
+                    ISkillStorage skillStorage, IKnowledge knowledge,
+                    LoomAgentProperties properties,
+                    cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
+                    CapabilityService capabilityService,
+                    cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService,
+                    io.micrometer.observation.ObservationRegistry observationRegistry) {
+  this(chatClient, mcp, embedTools, userConversation, file, skillStorage, knowledge, properties,
+          toolCallLogRepository, capabilityService, chatUsageService, observationRegistry, null);
+ }
+
+ public DefaultChat(ChatClient chatClient, IMcp mcp, List<IEmbedTool> embedTools,
+                    IUserConversation userConversation, IFile file,
+                    ISkillStorage skillStorage, IKnowledge knowledge,
+                    LoomAgentProperties properties,
+                    cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
+                    CapabilityService capabilityService,
+                    cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService,
+                    io.micrometer.observation.ObservationRegistry observationRegistry,
+                    cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository steeringAuditRepository) {
+  this(chatClient, mcp, embedTools, userConversation, file, skillStorage, knowledge, properties,
+          toolCallLogRepository, capabilityService, chatUsageService, observationRegistry,
+          steeringAuditRepository, null);
+ }
+
+ public DefaultChat(ChatClient chatClient, IMcp mcp, List<IEmbedTool> embedTools,
+                    IUserConversation userConversation, IFile file,
+                    ISkillStorage skillStorage, IKnowledge knowledge,
+                    LoomAgentProperties properties,
+                    cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
+                    CapabilityService capabilityService,
+                    cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService,
+                    io.micrometer.observation.ObservationRegistry observationRegistry,
+                    cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository steeringAuditRepository,
+                    cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository chatRoundRepository) {
   this.chatClient = chatClient;
   this.mcp = mcp;
   this.embedTools = embedTools;
@@ -71,6 +136,10 @@ public class DefaultChat implements IChat {
   this.toolCallLogRepository = toolCallLogRepository;
   this.capabilityService = capabilityService;
   this.chatUsageService = chatUsageService;
+  this.observationRegistry = observationRegistry != null
+          ? observationRegistry : io.micrometer.observation.ObservationRegistry.NOOP;
+  this.steeringAuditRepository = steeringAuditRepository;
+  this.chatRoundRepository = chatRoundRepository;
  }
 
  private final cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository;
@@ -209,6 +278,14 @@ public class DefaultChat implements IChat {
   String serverName = request.getServerName(); // localhost 或 IP
   int serverPort = request.getServerPort(); // 8080
   props.put("baseUrl", scheme + "://" + serverName + ":" + serverPort);
+  // D-3(Task 8/R21):StreamRunContext 先于此读取一次,既进 toolContext(askUser 阻塞
+  // 等待期间 pauseClock/resumeClock 使 runTimeout 只计活跃时长,人工等待不计 —— toolContext
+  // 禁 null 值,仅上下文在场时注入;子任务链自建 props 不含此键,不暂停行为不变),
+  // 也供下方 advisor param 使用(SseController → request attribute → 同一 ctx 引用)。
+  Object streamRunContext = request.getAttribute(StreamRunContext.CONTEXT_KEY);
+  if (streamRunContext instanceof StreamRunContext runCtx) {
+   props.put(StreamRunContext.CONTEXT_KEY, runCtx);
+  }
   requestSpec.toolContext(props);
 
   requestSpec.advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId));
@@ -218,6 +295,41 @@ public class DefaultChat implements IChat {
   // 聚合响应里。ChatUsageRecordingAdvisor 用 ChatClientMessageAggregator 拿到它。
   requestSpec.advisors(new cn.wubo.spring.ai.loom.agent.token.ChatUsageRecordingAdvisor(
           chatUsageService, conversationId, username, 100));
+
+  // agentic loop advisor(spec 2026-11-21 Task 5 挂载 / Task 6 接线+R15):逐请求挂载
+  // (LoomAgenticLoopAdvisor javadoc A5 钉死:绝不可做成 defaultAdvisor/共享 bean ——
+  // 子任务复用同一 ChatClient bean,defaultAdvisor 会被子任务链继承)。它 implements
+  // ToolAdvisor → 抑制 Spring AI auto-register 的默认 ToolCallingAdvisor,主链恰好一个
+  // tool advisor(S1,回归锁 LoomAgenticLoopAdvisorNoOpTest)。
+  // R15:显式注入客户端级 ObservationRegistry 的 ToolCallingManager —— per-request
+  // builder().build() 默认 manager 绑 NOOP,不注入则工具 Micrometer span 静默降级
+  // (auto-register 模板 DefaultChatClientBuilder:105-106 携带的 observationRegistry 随
+  // S1 抑制一同失效)。
+  requestSpec.advisors(LoomAgenticLoopAdvisor.builder()
+      .toolCallingManager(org.springframework.ai.model.tool.ToolCallingManager.builder()
+          .observationRegistry(observationRegistry)
+          .build())
+      // Task 7(G6/D-3):护栏阈值取绑定配置(消费方 yml spring.ai.loom.agent.loop.* 可配,
+      // 默认 10/1800 与 LoopProperty 一致)。
+      .maxContinuations(properties.getLoop().getMaxContinuations())
+      .runTimeoutSeconds(properties.getLoop().getRunTimeoutSeconds())
+      // Task 9(S4):steering 注入审计接线 —— 仓储 + 本请求归属逐请求传入
+      // (advisor 本身 per-request,seq 计数器随实例 per-run 重启)。仓储缺省
+      // null(旧直连构造/未装配)= 审计关闭,注入行为与 S4 前逐字节一致。
+      .steeringAudit(steeringAuditRepository, conversationId, username)
+      // 2026-12-05:中间轮文本增量落库 —— 带 tool_calls 的轮文本 chat memory 装不下,
+      // 与该迭代 ASSISTANT 行同一时间戳落 loom_chat_round,回放拼回正文。仓储缺省 null = 不落。
+      .roundTexts(chatRoundRepository, conversationId)
+      .build());
+  // StreamRunContext 经 SSE lambda → request attribute → advisor context 传递(Task 6 接线:
+  // SseController 在调 chat.stream() 前 request.setAttribute(CONTEXT_KEY, ctx);
+  // R14:advisor param 进 ChatClientRequest.context(ConcurrentHashMap),终端
+  // ChatModel*Advisor 以 Map.copyOf(request.context()) 建响应 context →
+  // LoomMemoryAdvisor.after() 与 doFinalizeLoop* 读到同一 ctx 引用)。
+  // Task 8:同一引用另经上方 toolContext 注入(askUser D-3 时钟),ctx 读取已提前。
+  if (streamRunContext instanceof StreamRunContext ctx) {
+    requestSpec.advisors(a -> a.param(StreamRunContext.CONTEXT_KEY, ctx));
+  }
 
   ToolCallbackProvider toolCallbackProvider = mcp.getVisibleToolCallbackProvider(username, chatRequestRecord.mcps());
 
@@ -317,6 +429,9 @@ public class DefaultChat implements IChat {
   sb.append("• 子任务与定时任务：委派后台执行、按计划自动运行\n");
   sb.append("• 文件管理：预览 / 下载 / 删除上传与工具产生的文件\n");
   sb.append("• 交互式提问：在聊天中弹出选项卡片，一问一答澄清关键决策\n");
+  // Task 7(spec 2026-11-21 §5.2):steering 引导句 —— 运行中用户补充的消息经 inbox 在
+  // 下一迭代边界注入为 USER 行(A4),模型须优先回应。措辞由 Task 15 契约测试锁定。
+  sb.append("• 运行中补充：运行中用户补充的消息具有最高优先级,先回应补充再继续原任务\n");
   java.util.Set<String> visibleToolGroups = capabilityService.visibleToolGroupsFor(username);
   if (visibleToolGroups.contains("tool_git")) {
    sb.append("• Git 仓库管理：clone / commit / push / 分支等仓库操作\n");

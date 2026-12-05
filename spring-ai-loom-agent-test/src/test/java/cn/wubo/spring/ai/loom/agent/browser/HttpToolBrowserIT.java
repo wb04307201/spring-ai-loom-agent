@@ -3,12 +3,17 @@ package cn.wubo.spring.ai.loom.agent.browser;
 import com.microsoft.playwright.APIResponse;
 import com.microsoft.playwright.BrowserContext;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.Route;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -146,19 +151,82 @@ class HttpToolBrowserIT extends BrowserTestBase {
     private void sendAndAwaitStream(Page page, String message) {
         page.fill("#textarea", message);
         page.click("#send-btn");
-        // ① 流开始:send 禁用 + stop 可见(页面初始态与"流结束"态相同,必须分两步)
+        // ① 流开始(Task 11 契约演进,spec §5.5 裁定 R2):RUNNING 态输入区不再禁用
+        //    send-btn(G1 steering 插话特性本意),开始信号改判 stop-btn 可见 && isStreaming。
+        //    页面初始态与"流结束"态相同,必须分两步等。
         page.waitForFunction(
-            "() => { const s=document.getElementById('send-btn');"
-                + " const t=document.getElementById('stop-btn');"
-                + " return s && s.disabled && t && t.style.display !== 'none'; }", null,
+            "() => { const t=document.getElementById('stop-btn');"
+                + " return t && t.style.display !== 'none'"
+                + " && window._loomAgent && window._loomAgent.state.isStreaming === true; }", null,
             new Page.WaitForFunctionOptions().setTimeout(30_000).setPollingInterval(500));
-        // ② 流结束
+        // ② 流结束 —— 但期间必须代为应答 askUser 卡片(S-00 修复,见 answerPendingAskUserCards javadoc)
+        //    不能用单条件 waitForFunction:askUser 阻塞期间流是活的,若不等它落定,
+        //    流永远不结束 ⇒ 180s 上限被击穿(完整套件约 40% 概率)。
+        long deadline = System.currentTimeMillis() + 180_000;
+        while (System.currentTimeMillis() < deadline) {
+            if (streamEnded(page)) return;
+            answerPendingAskUserCards(page);
+            page.waitForTimeout(500);
+        }
+        // 超时:留给调用方的断言去暴露(与原 waitForFunction 超时语义一致)
         page.waitForFunction(
             "() => { const s=document.getElementById('send-btn');"
                 + " const t=document.getElementById('stop-btn');"
                 + " return s && !s.disabled && s.textContent.trim() === '发送消息'"
                 + " && t && t.style.display === 'none'; }", null,
-            new Page.WaitForFunctionOptions().setTimeout(180_000).setPollingInterval(1_000));
+            new Page.WaitForFunctionOptions().setTimeout(1_000).setPollingInterval(200));
+    }
+
+    /** 流结束判据(RUNNING → IDLE):send-btn 恢复可用且文案复位 + stop-btn 隐藏。 */
+    private static boolean streamEnded(Page page) {
+        Object ended = page.evaluate(
+            "() => { const s=document.getElementById('send-btn');"
+                + " const t=document.getElementById('stop-btn');"
+                + " return !!(s && !s.disabled && s.textContent.trim() === '发送消息'"
+                + "   && t && t.style.display === 'none'); }");
+        return Boolean.TRUE.equals(ended);
+    }
+
+    /**
+     * S-00(Chrome 巡检 2026-12-03 发现):给 pending 的 askUser 卡片代选第一项并提交。
+     *
+     * <p><b>为什么需要</b>:{@link #sendAndAwaitStream} 只等"流结束";而 {@code askUser}
+     * 工具的语义是<b>阻塞等用户作答</b>(默认 {@code askuser.timeoutSeconds=300})。
+     * 本类用例 3 的 prompt 要求模型调用一个按 RBAC 设计<b>不可用</b>的 {@code invokeEndpoint},
+     * 模型常转而调用 universal 的 {@code askUser} 提问 ⇒ 浏览器里无人点卡 ⇒ 整条 SSE 流
+     * 挂死 ⇒ {@code sendAndAwaitStream} 的 180s 上限被击穿(完整套件中约 40% 概率)。
+     *
+     * <p><b>为什么这样修而不是改 prompt</b>:改 prompt 会削掉该用例的 RBAC 断言强度 ——
+     * 它断言的正是"未授 tool_http ⇒ 零 http 工具调用",而"模型被诱导去调不可用工具"
+     * 正是这个观察窗口的来源。代为作答保留了诱导性,只让流能走完。
+     *
+     * @return 本次代为作答的卡片数
+     */
+    private int answerPendingAskUserCards(Page page) {
+        // pending 卡片 = 已渲染且未冻结(.askuser-frozen 是"已答/未作答/转入对话"终态标记)
+        Object n = page.evaluate(
+            "() => { const cards=[...document.querySelectorAll('.askuser-card')]"
+                + "   .filter(c=>!c.classList.contains('askuser-frozen'));"
+                + " for (const c of cards) {"
+                + "   const opt=c.querySelector('.askuser-opt-input:not([data-custom-trigger])');"
+                + "   if (opt) {"
+                + "     opt.checked = true;"
+                // 单选卡片:前端挂 change → 直接 submit(qid, ev)。
+                // 用 click() 对未 focus 的 radio 不保证触发 change,故显式派发。
+                + "     opt.dispatchEvent(new Event('change', {bubbles:true}));"
+                // 多选卡片:前端**不挂** change 监听(app.js 只在 !ev.multiSelect 时挂),
+                // 必须显式点提交按钮 —— 否则卡片永远 pending,等待循环白转 180s(原缺陷复现)。
+                // 用 type 判别:多选的 input 是 checkbox,单选是 radio。
+                + "     if (opt.type === 'checkbox') {"
+                + "       const sb=c.querySelector('.askuser-submit'); if (sb) sb.click();"
+                + "     }"
+                + "     continue;"
+                + "   }"
+                // 退化:没有可选项(理论上不会发生)就点提交按钮
+                + "   const sb=c.querySelector('.askuser-submit'); if (sb) sb.click();"
+                + " }"
+                + " return cards.length; }");
+        return n == null ? 0 : ((Number) n).intValue();
     }
 
     /** 连续 3 次采样(2s 间隔)文本不变 ⇒ 渲染完成(照抄 ChatSmokeBrowserIT 的既定做法)。 */
@@ -288,6 +356,145 @@ class HttpToolBrowserIT extends BrowserTestBase {
      * 属于另一个测试类的职责。**如实记录,不做假装确定的粉饰。**
      */
 
+    // ==================== S-00 回归锁:askUser 卡片代为作答 ====================
+
+    /**
+     * S-00 回归锁(Chrome 巡检 2026-12-03 立案)。
+     *
+     * <p><b>缺陷</b>:用例 3 在完整套件中约 40% 概率 180s 超时。根因是模型被要求调用
+     * 按 RBAC 设计不可用的 {@code invokeEndpoint} ⇒ 转调 universal 的 {@code askUser}
+     * ⇒ {@code DefaultAskUserTool} 阻塞 300s 等作答 ⇒ 浏览器无人点卡 ⇒ 流挂死。
+     *
+     * <p><b>本用例验的是修复本身</b>(确定性,不打 LLM):
+     * 注入一张 pending 卡片(与生产 onFrame 同一入口
+     * {@code window._loomAgent.askUserCards.render})→ 调
+     * {@link #answerPendingAskUserCards} → 断言 answer 端点收到请求且卡片落定。
+     * 修复前(空实现)本用例必红。
+     */
+    @Test
+    @DisplayName("S-00:pending askUser 卡片被代选第一项并提交(流不再挂死)")
+    void answerPendingAskUserCardsSubmitsFirstOption() {
+        try (BrowserContext admin = adminContext(); BrowserContext ctx = provision(admin)) {
+            Page page = newPage(ctx);
+            openChatReady(page);
+
+            // answer 端点 mock:记录请求体 + 200(不真去问后端)
+            List<String> answers = Collections.synchronizedList(new ArrayList<>());
+            page.route("**/spring/ai/loom/ask/*/answer", route -> {
+                answers.add(route.request().postData());
+                route.fulfill(new Route.FulfillOptions()
+                    .setStatus(200).setContentType("application/json; charset=UTF-8")
+                    .setBody("{\"ok\":true}"));
+            });
+
+            // 注入一张 pending 卡片(载荷形状逐字段对齐后端 AskUserEvent 序列化)
+            pushAskCard(page, "q-s00", "要不要继续?");
+
+            assertThat(pendingAskUserCount(page))
+                .as("前置:注入后应有 1 张 pending 卡片")
+                .isEqualTo(1);
+
+            int answered = answerPendingAskUserCards(page);
+
+            assertThat(answered)
+                .as("应代为作答 1 张卡片(空实现返回 0 ⇒ 本断言红)")
+                .isEqualTo(1);
+
+            // submit() 是 async(内部 await fetch),evaluate 返回时 POST 可能还在飞
+            page.waitForFunction(
+                "() => !document.querySelector('.askuser-card:not(.askuser-frozen)')", null,
+                new Page.WaitForFunctionOptions().setTimeout(10_000).setPollingInterval(100));
+
+            assertThat(answers)
+                .as("answer 端点应收到恰好 1 次请求")
+                .hasSize(1);
+            assertThat(answers.get(0))
+                .as("代答应选第一项(方案A);answer 通道不带 mode(只有 dismiss 才带 mode:DISMISS)")
+                .contains("方案A")
+                .doesNotContain("DISMISS");
+            assertThat(pendingAskUserCount(page))
+                .as("作答后卡片应落定(pending 归零)")
+                .isZero();
+        }
+    }
+
+    /**
+     * S-00 回归锁(多选分支):{@code multiSelect=true} 的卡片前端<b>不挂</b> change→submit 监听
+     * (app.js 只在 {@code !ev.multiSelect} 时挂),必须显式点 {@code .askuser-submit}。
+     * 只勾选不点提交 ⇒ 卡片永远 pending ⇒ 等待循环白转 180s ⇒ 原缺陷复现。
+     */
+    @Test
+    @DisplayName("S-00:multiSelect 卡片必须显式点提交(change 监听不存在)")
+    void answerPendingAskUserCardsSubmitsOnMultiSelect() {
+        try (BrowserContext admin = adminContext(); BrowserContext ctx = provision(admin)) {
+            Page page = newPage(ctx);
+            openChatReady(page);
+
+            List<String> answers = Collections.synchronizedList(new ArrayList<>());
+            page.route("**/spring/ai/loom/ask/*/answer", route -> {
+                answers.add(route.request().postData());
+                route.fulfill(new Route.FulfillOptions()
+                    .setStatus(200).setContentType("application/json; charset=UTF-8")
+                    .setBody("{\"ok\":true}"));
+            });
+
+            pushAskCard(page, "q-s00-multi", "要哪些章节?", true);
+
+            assertThat(pendingAskUserCount(page))
+                .as("前置:注入后应有 1 张 pending 多选卡片")
+                .isEqualTo(1);
+
+            int answered = answerPendingAskUserCards(page);
+
+            assertThat(answered).as("应处理 1 张卡片").isEqualTo(1);
+
+            page.waitForFunction(
+                "() => !document.querySelector('.askuser-card:not(.askuser-frozen)')", null,
+                new Page.WaitForFunctionOptions().setTimeout(10_000).setPollingInterval(100));
+
+            assertThat(answers)
+                .as("多选卡片必须真的提交(只勾选不点提交 ⇒ 0 请求 ⇒ 本断言红)")
+                .hasSize(1);
+            assertThat(answers.get(0))
+                .as("多选 payload 的 answer 是数组")
+                .contains("方案A");
+            assertThat(pendingAskUserCount(page))
+                .as("作答后卡片应落定")
+                .isZero();
+        }
+    }
+
+    /** 注入一张 pending askUser 卡片 —— 与生产 onFrame 完全同一入口。 */
+    private static void pushAskCard(Page page, String qid, String question) {
+        pushAskCard(page, qid, question, false);
+    }
+
+    private static void pushAskCard(Page page, String qid, String question, boolean multiSelect) {
+        Map<String, Object> optionA = new LinkedHashMap<>();
+        optionA.put("label", "方案A");
+        optionA.put("description", null);
+        Map<String, Object> optionB = new LinkedHashMap<>();
+        optionB.put("label", "方案B");
+        optionB.put("description", "更快落地");
+        Map<String, Object> ev = new LinkedHashMap<>();
+        ev.put("questionId", qid);
+        ev.put("question", question);
+        ev.put("header", "方案选择");
+        ev.put("background", "需要你拍板");
+        ev.put("options", List.of(optionA, optionB));
+        ev.put("multiSelect", multiSelect);
+        ev.put("allowCustomInput", true);
+        ev.put("timeoutSeconds", 300);
+        page.evaluate("(f) => window._loomAgent.askUserCards.render(f)", ev);
+    }
+
+    private static int pendingAskUserCount(Page page) {
+        Object n = page.evaluate("() => window._loomAgent.askUserCards.pendingCount()");
+        return ((Number) n).intValue();
+    }
+
+    // ==================== 用例 3 ====================
+
     @Test
     @DisplayName("未授 tool_http 的用户:工具不进 tool_callbacks(RBAC 过滤真的挡住)")
     void unauthorizedUserGetsNoHttpTool() {
@@ -334,13 +541,18 @@ class HttpToolBrowserIT extends BrowserTestBase {
                     + "/flow?username=" + USER + "&page=0&size=500");
                 // ⚠️ 不能断言整段 flow 不含 "invokeEndpoint" —— prompt 里就写了它,
                 // USER 事件的文本会被匹配到 ⇒ 永远失败。必须只统计**工具事件**。
-                int toolEvents = countOccurrences(flow, "\"type\":\"TOOL_");
-                assertThat(toolEvents)
-                    .as("未授 tool_http ⇒ 工具压根不该注入给模型 ⇒ 不该有任何 TOOL_CALL/TOOL_RESULT"
-                        + "。实测 stats.toolCallCount=%s", extractToolCallCount(flow))
-                    .isZero();
-                assertThat(extractToolCallCount(flow))
-                    .as("后端统计的 toolCallCount 也应为 0")
+                // RBAC 断言(provider 无关):未授 tool_http ⇒ http 工具绝不注入 ⇒ 零 http 工具调用。
+                // 不能断言"零 TOOL_CALL" —— 模型可能调 universal 工具(getSkill/listAllowedDirectories
+                // 等,对所有用户可见)试探缺失的 invokeEndpoint;MiniMax 比 Qwen 更 agentic 会这么做。
+                // 只匹配工具事件的 "name":"<httpTool>"(USER/ASSISTANT 文本是 text/content 字段,不命中)。
+                int httpToolEvents = 0;
+                for (String t : new String[]{
+                        "invokeEndpoint", "httpBatch", "listEndpoints", "getEndpoint", "getRequestHistory"}) {
+                    httpToolEvents += countOccurrences(flow, "\"name\":\"" + t + "\"");
+                }
+                assertThat(httpToolEvents)
+                    .as("未授 tool_http ⇒ http 工具绝不注入给模型 ⇒ 零 http 工具调用"
+                        + "(universal 工具调用不计;实测 stats.toolCallCount=%s)", extractToolCallCount(flow))
                     .isZero();
             }
         }

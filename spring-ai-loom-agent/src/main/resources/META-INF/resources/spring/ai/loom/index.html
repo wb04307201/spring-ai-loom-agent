@@ -54,12 +54,15 @@
 
         <!-- Main Area -->
         <main class="main-area">
-          <!-- Chat Content -->
-          <div class="chat-content" id="mainContent">
-            <div class="welcome-message">
-              <h2>你好！我是你的 AI 助手</h2>
-              <p>有什么我可以帮助你的吗？现在可以开始聊天了</p>
+          <!-- Chat Content(外层 .chat-content-wrap 是回到底部按钮的定位锚点:按钮浮在消息区底边) -->
+          <div class="chat-content-wrap">
+            <div class="chat-content" id="mainContent">
+              <div class="welcome-message">
+                <h2>你好！我是你的 AI 助手</h2>
+                <p>有什么我可以帮助你的吗？现在可以开始聊天了</p>
+              </div>
             </div>
+            <button class="back-to-bottom-btn" id="back-to-bottom-btn">↓ 回到底部</button>
           </div>
 
           <!-- Conversation state strip (active schedules / recent failures) -->
@@ -163,8 +166,6 @@
               white-space: nowrap;
             }
           </style>
-
-          <button class="back-to-bottom-btn" id="back-to-bottom-btn">↓ 回到底部</button>
 
           <!-- Input Area -->
           <div class="input-area">

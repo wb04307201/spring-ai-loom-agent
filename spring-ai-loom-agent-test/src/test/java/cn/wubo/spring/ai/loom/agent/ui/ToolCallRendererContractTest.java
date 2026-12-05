@@ -53,11 +53,19 @@ class ToolCallRendererContractTest {
                 .as("startSubTask 必须分派到 chip 渲染器")
                 .contains("return renderSubtaskChip(entry, subtaskEvent);");
         assertThat(src)
-                .as("其余工具必须分派到折叠行渲染器")
-                .contains("return renderGenericToolCall(entry);");
+                .as("其余工具必须分派到折叠行渲染器（admin 流水页默认 allowGeneric）")
+                .contains("return allowGeneric ? renderGenericToolCall(entry, opts) : \"\";");
         assertThat(src)
                 .as("分派逻辑必须同时认 startSubTask 与 start_sub_task 两种写法")
                 .contains("name === \"startSubTask\" || name === \"start_sub_task\"");
+        assertThat(source("/META-INF/resources/spring/ai/loom/app.js"))
+                .as("主聊天界面回放必须以 allowGeneric:false 调用渲染器 —— 通用工具条目与无记录的"
+                        + "子任务条目一律不渲染（实时同样没有），admin 流水页不传该参数")
+                .contains("render(msg, null, null, { allowGeneric: false })");
+        assertThat(source("/META-INF/resources/spring/ai/loom/admin/conversation.js"))
+                .as("admin 流水页必须以 showResult:false 调用渲染器 —— 结果已在同 id 的 TOOL_RESULT "
+                        + "事件行「返回值」里，工具调用行不重复渲染结果段")
+                .contains("{ showResult: false }");
     }
 
     @Test
@@ -114,6 +122,23 @@ class ToolCallRendererContractTest {
         assertThat(src)
                 .as("选中项必须加 askuser-opt-chosen 类才能高亮")
                 .contains("askuser-opt-chosen");
+    }
+
+    @Test
+    @DisplayName("Task 13 第五终态:DISMISS result 前缀识别 → 「💬 转入对话」徽章,且 answer 互斥清空")
+    void dismissedTerminalBadge() throws IOException {
+        String src = rendererSource();
+        // Task 8(D-2) 契约:dismiss 的 tool result = spec §5.3 固定短文本前缀
+        // Task 16(T13 minor①)收紧:必须**行首锚定** —— 用户自定义答案恰含该字面时不误判
+        assertThat(src)
+                .as("必须按 [用户想先聊聊] 行首锚定前缀识别 DISMISS result(与后端 DefaultAskUserTool 文本耦合)")
+                .contains("/^\\[用户想先聊聊\\]/");
+        assertThat(src)
+                .as("dismissed 必须优先于 answer 判定(answered 取 null),否则徽章错显已答/答案比对错乱")
+                .contains("dismissed ? null : /\\[用户已回答\\]");
+        assertThat(src)
+                .as("第五终态徽章文案")
+                .contains("💬 转入对话");
     }
 
     @Test
@@ -175,26 +200,31 @@ class ToolCallRendererContractTest {
     }
 
     @Test
-    @DisplayName("历史工具调用挂在 AI 气泡内部，不是独立气泡")
+    @DisplayName("历史工具调用挂在 AI 气泡内部，不是独立气泡（R25：缓冲统一落位，无悬浮回退）")
     void toolCallsRenderInsideBotBubble() throws IOException {
         String appJs = source("/META-INF/resources/spring/ai/loom/app.js");
-        int start = appJs.indexOf("} else if (role === \"TOOL_CALL\") {");
-        assertThat(start).as("应能定位 TOOL_CALL 分支").isGreaterThan(-1);
-        String branch = appJs.substring(start, Math.min(start + 1200, appJs.length()));
+        int branch = appJs.indexOf("} else if (role === \"TOOL_CALL\") {");
+        assertThat(branch).as("应能定位 TOOL_CALL 分支").isGreaterThan(-1);
+        int start = appJs.indexOf("renderMessages(messages) {");
+        int end = appJs.indexOf("scrollToBottom() {", start);
+        String body = appJs.substring(start, end);
 
-        assertThat(branch)
-                .as("必须挂进上一个 AI 气泡（_lastBotBubble），而非新建 chat-item —— "
-                        + "独立气泡会把一次 AI 回复拆成两段")
-                .contains("this._lastBotBubble");
-        assertThat(branch)
-                .as("应插在 .bubble-actions 之前（即正文之后、操作按钮之前）")
-                .contains("insertBefore(node, actions)");
-        assertThat(branch)
+        assertThat(body)
+                .as("工具条目必须先缓冲、在分段/轮次收口处统一 flush —— 服务端 interleave 后"
+                        + "工具恒先于本轮 ASSISTANT 到达，立即挂载无法区分本轮/上轮归属")
+                .contains("toolBuffer.push(node)");
+        assertThat(body)
+                .as("flush 必须插进所属气泡 .bubble-actions 之前（正文之后），而非新建 chat-item")
+                .contains("bubble.insertBefore(node, actions)");
+        assertThat(body)
+                .as("R25 收敛：不得再有 `_lastBotBubble || mainContent` 悬浮回退（旧过渡态）")
+                .doesNotContain("|| this.mainContent");
+        assertThat(body)
                 .as("不应再新建 chat-item（旧实现）")
                 .doesNotContain("chat-item chat-item-left tool-call-item");
-        assertThat(branch)
-                .as("不应再 append 到 mainContent（那会变成独立气泡）")
-                .doesNotContain("this.mainContent.appendChild(item)");
+        assertThat(body)
+                .as("TOOL_CALL 分支不再直接 append 到 mainContent（那会变成悬浮）")
+                .doesNotContain("host.appendChild(node)");
 
         assertThat(appJs)
                 .as("renderBotMessage 必须记录最近的气泡供 TOOL_CALL 挂载")

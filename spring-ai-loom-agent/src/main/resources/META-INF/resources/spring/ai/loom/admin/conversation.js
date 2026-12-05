@@ -274,6 +274,15 @@
         window.__flowSubtaskIndex[ev.data.id] = ev.data;
       }
     });
+    // 工具结果索引：流水接口把 result / isError / durationMs 放在**同 id 的 TOOL_RESULT 事件**里，
+    // TOOL_CALL 事件本身只有 id / name / args。不合并的话 askUser 卡片恒显「未作答」、
+    // 通用行耗时与结果恒空（2026-12-05 回放与实时同构改造时实测）。
+    window.__flowToolResultIndex = {};
+    allEvents.forEach((ev) => {
+      if (ev.type === "TOOL_RESULT" && ev.data && ev.data.id) {
+        window.__flowToolResultIndex[ev.data.id] = ev.data;
+      }
+    });
 
     flowContainer.innerHTML = filtered.map(renderEvent).join("");
     // 工具调用富渲染的折叠交互（askUser 卡片只读，无交互；chip / 通用行可展开）
@@ -370,11 +379,23 @@
           "</details>";
         break;
       }
-      case "USER":
+      case "USER": {
         icon = "👤";
+        // Task 16 / R32-G1(矩阵 D2):「用户插话」徽章 —— steering 注入的 USER 行由
+        // 后端 B2 豁免分支附 data.steering=true(ConversationFlowService,保留真实
+        // 注入时刻 ts);turn-initial 行无此键。徽章是视觉区分,文案为静态中文文本,
+        // 不引入新的转义面。
+        const steeringBadge =
+          d.steering === true
+            ? '<span class="flow-steering-badge" title="AI 运行中用户插话,此时刻即注入模型上下文的时刻">用户插话</span>'
+            : "";
         body =
-          '<div class="flow-content">' + escapeHtml(d.content || "") + "</div>";
+          steeringBadge +
+          '<div class="flow-content">' +
+          escapeHtml(d.content || "") +
+          "</div>";
         break;
+      }
       case "ASSISTANT": {
         icon = "🤖";
         let thinking = "";
@@ -434,19 +455,29 @@
               parsedArgs = { _raw: d.args };
             }
           }
+          // 结果 / 耗时来自同 id 的 TOOL_RESULT 事件（见 __flowToolResultIndex 注释）
+          const res = (window.__flowToolResultIndex || {})[d.id];
           const entry = {
             messageType: "TOOL_CALL",
             toolName: d.name,
             toolCallId: d.id,
             arguments: parsedArgs,
-            result: d.result || "",
-            isError: !!d.isError,
-            durationMs: d.durationMs,
+            result: (res && res.result) || d.result || "",
+            isError: res ? !!res.isError : !!d.isError,
+            durationMs: d.durationMs != null ? d.durationMs : res && res.durationMs,
             truncated: !!d.truncated,
           };
-          // 子任务：若同 id 有 SUBTASK 事件则合并（含状态/耗时/结果）
+          // 子任务：若同 id 有 SUBTASK 事件则合并（含状态/耗时/结果）；并行 startSubTasks
+          // 按 prompt 与全部 SUBTASK 事件配对（旧实现只按工具调用 id 查，子任务 id 对不上恒落空）。
+          // showResult:false —— 通用折叠行只展示参数，结果仍在同 id 的 TOOL_RESULT 事件行
+          // 「返回值」里（合并后的 result 只供 askUser 判状态、供 chip 用）。
           const st = (window.__flowSubtaskIndex || {})[d.id];
-          body = window.ToolCallRenderer.render(entry, st);
+          body = window.ToolCallRenderer.render(
+            entry,
+            st,
+            Object.values(window.__flowSubtaskIndex || {}),
+            { showResult: false },
+          );
           break;
         }
         let argsHtml = "";

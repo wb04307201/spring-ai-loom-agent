@@ -2,6 +2,7 @@ package cn.wubo.loom.file.core;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
@@ -714,6 +715,13 @@ public class FileOperations {
                         sb.append("行数: ").append(lineCount).append("\n");
                     } catch (IOException e) {
                         // Ignore
+                    } catch (UncheckedIOException e) {
+                        // 二进制文件(PNG/PDF 等):Files.lines 的流操作遇到非 UTF-8 字节时
+                        // 抛的是 UncheckedIOException(包装 MalformedInputException)，
+                        // **不是** IOException ⇒ 上面的 catch 捕不到 ⇒ 异常穿透出方法，
+                        // 被 Spring AI 包成 ToolExecutionException 返给 LLM(巡检 S-01 实测)。
+                        // 这里降级为"跳过行数",其余元数据照常返回。
+                        sb.append("行数: 跳过（二进制文件，非 UTF-8 文本）\n");
                     }
                 }
             }
