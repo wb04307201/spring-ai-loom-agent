@@ -14,10 +14,10 @@ import java.util.List;
  * H2 / JDBC-backed {@link ILoomChatSteeringRepository}（spec 2026-11-21
  * agentic-loop-steering §5.9，Task 9 / S4）。
  *
- * <p>Schema 主路径是 Flyway {@code V1.0__init.sql} 末尾的 {@code loom_chat_steering}
- * 段（项目只跑全新库）；{@link #ensureSchema()} 为幂等兜底（Flyway 被绕过 / 消费方
- * 自带库的部署），仿 {@code JdbcLoomScheduleExecutionRepository}：bean 装配时调用一次，
- * 重复调用零副作用。
+ * <p>Schema 主路径是 Flyway {@code V2.1__add_chat_steering_and_chat_round.sql} 第一段
+ * （2026-12-05 起 V1.0 冻结为 v1.2.1 基线，1.2.2 的增量走 V2.1）；{@link #ensureSchema()}
+ * 为幂等兜底（Flyway 被绕过 / 消费方自带库的部署），仿
+ * {@code JdbcLoomScheduleExecutionRepository}：bean 装配时调用一次，重复调用零副作用。
  *
  * <p>本实现不吞 {@link #record} 异常 —— 聊天流保护在调用方
  * （{@code LoomAgenticLoopAdvisor} 注入点 try/catch + log.warn，与
@@ -29,7 +29,7 @@ public class JdbcLoomChatSteeringRepository implements ILoomChatSteeringReposito
 
     private static final Logger log = LoggerFactory.getLogger(JdbcLoomChatSteeringRepository.class);
 
-    /** 与 V1.0 段同形（spec §5.9 原文），仅多 IF NOT EXISTS 做幂等兜底。 */
+    /** 与 V2.1 第一段同形（spec §5.9 原文），仅多 IF NOT EXISTS 做幂等兜底。 */
     private static final String DDL = "CREATE TABLE IF NOT EXISTS " + TABLE_NAME + " ("
             + " id BIGINT AUTO_INCREMENT PRIMARY KEY,"
             + " conversation_id VARCHAR(255) NOT NULL,"
@@ -68,7 +68,7 @@ public class JdbcLoomChatSteeringRepository implements ILoomChatSteeringReposito
 
     /**
      * 幂等兜底建表（IF NOT EXISTS），仿 {@code JdbcLoomScheduleExecutionRepository}。
-     * 主路径 schema 来自 V1.0 Flyway 段；本方法保证绕过 Flyway 的部署同样可写。
+     * 主路径 schema 来自 V2.1 增量脚本；本方法保证绕过 Flyway 的部署同样可写。
      */
     public void ensureSchema() {
         jdbc.execute(DDL);

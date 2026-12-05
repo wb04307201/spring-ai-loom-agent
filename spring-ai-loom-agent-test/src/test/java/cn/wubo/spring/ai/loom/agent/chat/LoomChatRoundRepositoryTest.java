@@ -18,7 +18,7 @@ import static org.assertj.core.api.Assertions.assertThatCode;
  * {@code LoomChatSteeringRepositoryTest} 模式）。
  *
  * <p>锁定语义：文本 CLOB 多字节无损 round-trip；同 ASSISTANT 行按 round_seq 定序；
- * {@code ensureSchema()} 幂等；会话隔离；删除会话级联；V1.0 Flyway 段建表后免兜底可用。
+ * {@code ensureSchema()} 幂等；会话隔离；删除会话级联；库迁移(V1.0 + V2.1)建表后免兜底可用。
  */
 @DisplayName("loom_chat_round 中间轮文本仓储(round-trip / 幂等 / 定序 / 隔离)")
 class LoomChatRoundRepositoryTest {
@@ -98,8 +98,8 @@ class LoomChatRoundRepositoryTest {
     }
 
     @Test
-    @DisplayName("V1.0 Flyway 迁移建表可用 —— 全新库跑完迁移后仓储零兜底直写直读")
-    void flywayV10_createsTable_usableWithoutEnsureSchema() {
+    @DisplayName("库迁移(V1.0 + V2.1)建表可用 —— 全新库跑完迁移后仓储零兜底直写直读")
+    void flywayMigrations_createTable_usableWithoutEnsureSchema() {
         DriverManagerDataSource fresh = new DriverManagerDataSource();
         fresh.setDriverClassName("org.h2.Driver");
         fresh.setUrl("jdbc:h2:mem:loom-round-flyway-" + System.nanoTime() + ";DB_CLOSE_DELAY=-1");

@@ -519,10 +519,13 @@ public class LoomAgentConfiguration {
         }
 
         /**
-         * 库的 SQL 用 版本号（与业务的 区分），走 Spring Boot 默认 Flyway 实例
-         * （classpath:db/migration + flyway_schema_history）。这样库和业务模块都在 db/migration，
-         * 业务模块开发者按 Flyway 默认规则写 SQL 即可。
-         * 版本号字典序：< ，库 SQL 先建表 + admin，业务的 后 seed mcp / skill。
+         * 库迁移走 Spring Boot 默认 Flyway 实例（classpath:db/migration + flyway_schema_history）。
+         * 这样库和业务模块都在 db/migration，业务模块开发者按 Flyway 默认规则写 SQL 即可。
+         *
+         * <p>版本号约定（2026-12-05 起）：库层 V1.0 / V2.0 已随 v1.2.1 发布并冻结，之后的库层
+         * 增量只追加 V2.<n>（必须大于已发布最大版本）。业务 / 测试数据的版本号由使用方自管，
+         * 但必须大于库当前最大版本 —— Flyway 12.8.0 把"低于已应用最大版本"的待应用迁移判为
+         * Ignored（不执行；校验开着时启动直接失败）。
          */
         @Bean
         public org.springframework.boot.flyway.autoconfigure.FlywayConfigurationCustomizer libraryFlywayCustomizer() {
@@ -642,7 +645,7 @@ public class LoomAgentConfiguration {
         }
 
         // ============== ：loom_chat_steering steering 注入审计仓储(Task 9 / S4) ==============
-        // schema 主路径是 V1.0 Flyway 段;ensureSchema() 是幂等兜底(仿
+        // schema 主路径是 V2.1 增量脚本;ensureSchema() 是幂等兜底(仿
         // loomScheduleExecutionRepository 的装配风格),保证绕过 Flyway 的部署同样可写。
         @Bean
         @ConditionalOnMissingBean(cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository.class)
@@ -655,8 +658,8 @@ public class LoomAgentConfiguration {
         }
 
         // ============== ：loom_chat_round 中间轮文本仓储(2026-12-05 回放与实时同构) ==============
-        // schema 主路径是 V1.0 Flyway 段;ensureSchema() 是幂等兜底(仿 steering 审计仓储),
-        // 保证绕过 Flyway / 已有实例的部署同样可写,不必清库。
+        // schema 主路径是 V2.1 增量脚本;ensureSchema() 是幂等兜底(仿 steering 审计仓储),
+        // 保证绕过 Flyway 的部署同样可写。
         @Bean
         @ConditionalOnMissingBean(cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository.class)
         public cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository defaultLoomChatRoundRepository(

@@ -6,7 +6,7 @@ spring:
       username: sa
       password: 123456
   flyway:
-    validate-on-migrate: false
+    # 校验保持默认开启(2026-12-05 起库迁移文件发布后冻结,改动会被 checksum 失配拦住)
     encoding: UTF-8
   h2:
     console:

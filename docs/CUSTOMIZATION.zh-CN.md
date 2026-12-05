@@ -523,7 +523,7 @@ Spring AI 支持多种模型，通过配置对应 Starter 和 API Key 自动切�
 
 | 项目 | 内容 |
 |----------|------------------------------------------------------------------|
-| **默认配置** | 库自带 `__init.sql`（基础表结构 + admin seed）和 `__subtask_and_schedule.sql`（子任务 / 定时表 + 侧边栏列）在 `classpath:db/migration/`。应用模块在同目录下加自己的迁移（如 `__xxx.sql`）；Spring Boot 默认 Flyway 按版本号顺序跑、单一 `flyway_schema_history` 表。库**不**覆盖 Flyway 默认路径和 history 表。 |
+| **默认配置** | 库自带 `V1.0__init.sql`（基础表结构 + admin seed）、`V2.0__init.sql` 和 `V2.1__add_chat_steering_and_chat_round.sql` 在 `classpath:db/migration/`。`V1.0` / `V2.0` 自 v1.2.1 起冻结为基线，之后的库层变化一律新增 `V2.<n>__<desc>.sql`（版本号大于已发布最大版本、只做加法且幂等）。应用模块在同目录下加自己的迁移；Spring Boot 默认 Flyway 按版本号顺序跑、单一 `flyway_schema_history` 表。库**不**覆盖 Flyway 默认路径和 history 表（只设 `baseline-on-migrate` 与 `baseline-version=0`）。**应用方迁移的版本号规则**：必须大于库当前最大版本 —— Flyway 会把"低于已应用最大版本"的待应用迁移判为 `Ignored`（不执行；校验开着时启动失败）。 |
 
 ---
 
@@ -563,7 +563,7 @@ Spring AI 支持多种模型，通过配置对应 Starter 和 API Key 自动切�
 | 方式 | 适合 | 入口 |
 |---|---|---|
 | 控制台（admin） | demo 数据 / 一次性 seed | 浏览器登录 admin → 控制台 → Skill 市场 |
-| 业务模块 SQL | 业务模块作者 seed 自己的 mcp / skill | `src/main/resources/db/migration/V1__xxx.sql`（已被库占用，业务用 V1 或 + 即可） |
+| 业务模块 SQL | 业务模块作者 seed 自己的 mcp / skill | `src/main/resources/db/migration/V<版本>__xxx.sql`（版本号须大于库当前最大版本，见 §3.7） |
 | 真实用户 | 用户自建 | 聊天 UI 技能库 → 我的 Tab → + 新建 |
 | REST API | 程序化操作 | [./API.zh-CN.md → §6 技能管理](./API.zh-CN.md#6-技能管理) |
 

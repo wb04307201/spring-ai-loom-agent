@@ -95,14 +95,14 @@ class LoomChatSteeringRepositoryTest {
     }
 
     @Test
-    @DisplayName("V1.0 Flyway 迁移建表可用 —— 全新库跑完迁移后仓储零兜底直写直读")
-    void flywayV10_createsTable_usableWithoutEnsureSchema() {
+    @DisplayName("库迁移(V1.0 + V2.1)建表可用 —— 全新库跑完迁移后仓储零兜底直写直读")
+    void flywayMigrations_createTable_usableWithoutEnsureSchema() {
         org.flywaydb.core.Flyway flyway = org.flywaydb.core.Flyway.configure()
                 .dataSource(freshDs())
                 .locations("classpath:db/migration")
                 .load();
         assertThat(flyway.migrate().success).isTrue();
-        // 仓储实例不调 ensureSchema —— 表必须已由 V1.0 段建好(V1.0 新段语法锁)
+        // 仓储实例不调 ensureSchema —— 表必须已由 V2.1 增量脚本建好(V2.1 语法锁)
         JdbcLoomChatSteeringRepository viaFlyway = new JdbcLoomChatSteeringRepository(
                 new JdbcTemplate(flyway.getConfiguration().getDataSource()));
         viaFlyway.record("conv-flyway", "carol", "🚀部署dev分支", Instant.parse("2026-11-22T13:00:00Z"), 7);

@@ -14,7 +14,7 @@ import java.util.List;
 /**
  * H2 / JDBC-backed {@link ILoomChatRoundRepository}（2026-12-05 回放与实时同构）。
  *
- * <p>Schema 主路径是 Flyway {@code V1.0__init.sql} 的 {@code loom_chat_round} 段；
+ * <p>Schema 主路径是 Flyway {@code V2.1__add_chat_steering_and_chat_round.sql} 第二段；
  * {@link #ensureSchema()} 为幂等兜底（Flyway 被绕过 / 消费方自带库的部署），仿
  * {@code JdbcLoomChatSteeringRepository}：bean 装配时调用一次，重复调用零副作用。
  *
@@ -30,7 +30,7 @@ public class JdbcLoomChatRoundRepository implements ILoomChatRoundRepository {
 
     private static final Logger log = LoggerFactory.getLogger(JdbcLoomChatRoundRepository.class);
 
-    /** 与 V1.0 段同形，仅多 IF NOT EXISTS 做幂等兜底。主键即 (conversation_id, assistant_ts, round_seq) 查询索引。 */
+    /** 与 V2.1 第二段同形，仅多 IF NOT EXISTS 做幂等兜底。主键即 (conversation_id, assistant_ts, round_seq) 查询索引。 */
     private static final String DDL = "CREATE TABLE IF NOT EXISTS " + TABLE_NAME + " ("
             + " conversation_id VARCHAR(255) NOT NULL,"
             + " assistant_ts TIMESTAMP(6) NOT NULL,"
@@ -60,7 +60,7 @@ public class JdbcLoomChatRoundRepository implements ILoomChatRoundRepository {
         this.jdbc = jdbc;
     }
 
-    /** 幂等兜底建表（IF NOT EXISTS）。主路径 schema 来自 V1.0 Flyway 段。 */
+    /** 幂等兜底建表（IF NOT EXISTS）。主路径 schema 来自 V2.1 增量脚本。 */
     public void ensureSchema() {
         jdbc.execute(DDL);
         log.debug("JdbcLoomChatRoundRepository schema ensured at {}", TABLE_NAME);
