@@ -334,15 +334,28 @@
       </div>`;
   }
 
-  /** 其余工具：折叠行（工具名 + 耗时 + 可展开的参数/结果）。admin 流水页用。 */
-  function renderGenericToolCall(entry) {
+  /**
+   * 其余工具：折叠行（工具名 + 耗时 + 可展开的参数/结果）。admin 流水页用。
+   *
+   * @param entry 工具调用条目
+   * @param opts 可选 —— `{ showResult: false }` 时只渲染「参数」段：admin 流水页的结果
+   *   已经在同 id 的 TOOL_RESULT 事件行「返回值」里，工具调用行不再重复（否则取消勾选
+   *   「工具结果」也藏不住结果）。合并后的 result 仍供 askUser 判状态、供 chip 用。
+   */
+  function renderGenericToolCall(entry, opts) {
     const name = esc(entry.toolName || "tool");
     const dur = fmtDuration(entry.durationMs);
     const isErr = !!entry.isError;
     const argsJson = JSON.stringify(entry.arguments || {}, null, 2);
-    const result = String(entry.result || "");
-    const truncatedNote = entry.truncated
+    const showResult = !(opts && opts.showResult === false);
+    const result = showResult ? String(entry.result || "") : "";
+    const truncatedNote = showResult && entry.truncated
       ? `<div class="tool-call-truncated">… (已截断，完整内容见 admin 流水页)</div>`
+      : "";
+    const resultSection = showResult
+      ? `<div class="tool-call-section-label">结果</div>
+          <pre class="tool-call-result">${esc(result)}</pre>
+          ${truncatedNote}`
       : "";
 
     return `
@@ -358,9 +371,7 @@
         <div class="tool-call-body" style="display:none">
           <div class="tool-call-section-label">参数</div>
           <pre class="tool-call-args">${esc(argsJson)}</pre>
-          <div class="tool-call-section-label">结果</div>
-          <pre class="tool-call-result">${esc(result)}</pre>
-          ${truncatedNote}
+          ${resultSection}
         </div>
       </div>`;
   }
@@ -379,7 +390,8 @@
    * @param subtaskEvents 可选 —— admin 流水页的全部 SUBTASK 事件（并行子任务按 prompt 配对）
    * @param opts 可选 —— `{ allowGeneric: false }` 时不产出任何通用折叠行 / 旧形态 chip：
    *   主聊天界面用（实时从不显示通用工具；子任务没有记录 = 工具在参数校验阶段就返回，
-   *   实时同样没有 chip），admin 流水页不传该参数、保持原样。
+   *   实时同样没有 chip）；`{ showResult: false }` 时通用折叠行只渲染「参数」段：
+   *   admin 流水页用（结果已在同 id 的 TOOL_RESULT 事件行里）。两个调用方都不传时保持原样。
    * @returns {string} HTML 字符串（空串 = 该条目在当前调用方下不渲染）
    */
   function render(entry, subtaskEvent, subtaskEvents, opts) {
@@ -393,7 +405,7 @@
       if (!allowGeneric) return "";
       if (name === "startSubTask" || name === "start_sub_task") return renderSubtaskChip(entry, subtaskEvent);
     }
-    return allowGeneric ? renderGenericToolCall(entry) : "";
+    return allowGeneric ? renderGenericToolCall(entry, opts) : "";
   }
 
   /** 条目种类 —— 调用方据此决定落位（主界面：askuser 进 .askuser-slot，subtask 进气泡末尾）。 */

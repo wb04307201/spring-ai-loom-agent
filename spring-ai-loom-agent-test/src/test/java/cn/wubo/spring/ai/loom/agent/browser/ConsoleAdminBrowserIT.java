@@ -332,6 +332,14 @@ class ConsoleAdminBrowserIT extends BrowserTestBase {
             // 通用工具行:耗时来自 TOOL_RESULT
             assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-build'] .tool-call-duration").textContent())
                     .as("通用行耗时来自同 id 的 TOOL_RESULT").isEqualTo("3.2s");
+            // 通用工具行只展示参数:结果仍在 TOOL_RESULT 事件行的「返回值」里,不在两处重复
+            // (合并后的 result 只供 askUser 判状态、供 chip 用);否则取消勾选「工具结果」也藏不住结果。
+            assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-build'] .tool-call-args").count())
+                    .as("通用行仍展示参数").isEqualTo(1);
+            assertThat(page.locator(".tool-call-row[data-tool-call-id='tc-build'] .tool-call-result").count())
+                    .as("通用行不再重复渲染结果段").isZero();
+            assertThat(page.locator(".flow-event-TOOL_RESULT details.flow-result").count())
+                    .as("结果仍在 TOOL_RESULT 事件行(三条工具各一个返回值折叠区)").isEqualTo(3);
 
             // 并行子任务:按 prompt 与 SUBTASK 事件配对,渲染成 chip(不再退化成通用行)
             assertThat(page.locator(".subtask-chip-wrapper").count()).isEqualTo(2);

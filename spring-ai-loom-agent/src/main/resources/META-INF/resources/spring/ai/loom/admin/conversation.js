@@ -468,12 +468,15 @@
             truncated: !!d.truncated,
           };
           // 子任务：若同 id 有 SUBTASK 事件则合并（含状态/耗时/结果）；并行 startSubTasks
-          // 按 prompt 与全部 SUBTASK 事件配对（旧实现只按工具调用 id 查，子任务 id 对不上恒落空）
+          // 按 prompt 与全部 SUBTASK 事件配对（旧实现只按工具调用 id 查，子任务 id 对不上恒落空）。
+          // showResult:false —— 通用折叠行只展示参数，结果仍在同 id 的 TOOL_RESULT 事件行
+          // 「返回值」里（合并后的 result 只供 askUser 判状态、供 chip 用）。
           const st = (window.__flowSubtaskIndex || {})[d.id];
           body = window.ToolCallRenderer.render(
             entry,
             st,
             Object.values(window.__flowSubtaskIndex || {}),
+            { showResult: false },
           );
           break;
         }

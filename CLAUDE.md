@@ -220,7 +220,7 @@ Organized into 7 nested static `@Configuration` classes:
      - **admin 重置用户密码** —— `PUT /admin/users/{username}/password`(body `ResetPasswordRequest{newPassword}`);`IUser.resetPassword` **不校验旧密码**(admin 无从得知)。**权限边界**:目标为 ADMIN 时一律拒绝(比 `deleteUser` 的"最后一个管理员保护"更严格 —— 删除只保护最后一个,重置**一个都不许**,因为重置后可登录成对方 = 静默接管)。UI 侧 ADMIN 行按钮 `disabled`。弹窗明示"请将新密码转告用户"(admin 手输密码 ⇒ admin 知情,是产品取舍)
      - **日志页拆双 tab** —— `stats.html` 由单一 token 统计拆为「Token 用量」(纯统计,柱图/表格用户名**不可点**)+「对话日志」(用户列表 → `user.html` → `conversation.html`)。**用户对话入口唯一化**:此前三处指向 `user.html`(柱图整行 / 表格用户名 / 对话日志表),前两处依赖"当月有 token 数据",新部署时是空的进不去
      - **待审核 chip 可点** —— console 页由"两市场求和成一个数字"改为分市场显示「技能市场 (N)」「知识库市场 (N)」,各自 `<a>` 跳对应市场页;市场页新增 `?status=PENDING` URL 过滤(否则跳过去还得自己在长表里找)。0 项的市场不渲染
-     - **工具调用富渲染** —— 新增 `tool-call-renderer.js`(主界面与 admin 流水页共用):askUser → 只读卡片(复用 `.askuser-card` + `askuser-frozen` 修饰符,选项 disabled)、子任务 → chip(含状态/耗时/结果)、其余 → 折叠行。所有用户可控字段经 `esc()` 转义;`askUser.optionsJson` 豁免截断(卡片选项的唯一来源)。2026-11-21 增第五终态:DISMISS 固定文本按**行首锚定前缀** `/^\[用户想先聊聊\]/` 识别 → "💬 转入对话"徽章(与已答/未作答互斥;锚定防自定义答案含同字面误判,T16 收紧)。2026-12-05 起主界面只渲染 askUser 与子任务(见 Data Layer「工具调用注入历史会话」),通用折叠行仅 admin 流水页使用
+     - **工具调用富渲染** —— 新增 `tool-call-renderer.js`(主界面与 admin 流水页共用):askUser → 只读卡片(复用 `.askuser-card` + `askuser-frozen` 修饰符,选项 disabled)、子任务 → chip(含状态/耗时/结果)、其余 → 折叠行。所有用户可控字段经 `esc()` 转义;`askUser.optionsJson` 豁免截断(卡片选项的唯一来源)。2026-11-21 增第五终态:DISMISS 固定文本按**行首锚定前缀** `/^\[用户想先聊聊\]/` 识别 → "💬 转入对话"徽章(与已答/未作答互斥;锚定防自定义答案含同字面误判,T16 收紧)。2026-12-05 起主界面只渲染 askUser 与子任务(见 Data Layer「工具调用注入历史会话」),通用折叠行仅 admin 流水页使用;admin 调用渲染器传 `{ showResult: false }` —— 通用行只展示参数,结果在同 id 的 TOOL_RESULT 事件行「返回值」里(合并后的 result 只供 askUser 判状态、供 chip 用)
 
 #### Universal 工具(M6:平台默认能力,不受 RBAC 控制)
 
