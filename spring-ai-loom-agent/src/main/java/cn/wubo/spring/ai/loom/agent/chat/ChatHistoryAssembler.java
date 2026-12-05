@@ -9,8 +9,10 @@ import org.springframework.ai.content.MediaContent;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -72,10 +74,24 @@ public final class ChatHistoryAssembler {
                                                      String conversationId,
                                                      List<Message> messages,
                                                      List<Map<String, Object>> toolEntries) {
+        return assemble(jdbcTemplate, conversationId, messages, toolEntries, List.of());
+    }
+
+    /**
+     * 装配历史回放响应体(含中间轮文本拼接)。
+     *
+     * @param roundRows {@code loom_chat_round} 的中间轮文本(可为 null / 空 = 无中间轮,输出与 4 参重载一致)
+     */
+    public static List<Map<String, Object>> assemble(JdbcTemplate jdbcTemplate,
+                                                     String conversationId,
+                                                     List<Message> messages,
+                                                     List<Map<String, Object>> toolEntries,
+                                                     List<cn.wubo.spring.ai.loom.agent.model.ChatRoundRow> roundRows) {
         List<Message> msgs = messages == null ? List.of() : messages;
         List<Map<String, Object>> tools = toolEntries == null ? List.of() : toolEntries;
 
         List<Instant> rowTs = queryMemoryTimestamps(jdbcTemplate, conversationId, msgs.size());
+        Map<Instant, List<String>> roundsByTs = indexRoundTexts(roundRows);
 
         // 稳定排序:先消息(仓储原序),后工具条目;比较键 = 时间戳(null 排末尾)
         record Timed(Instant ts, Map<String, Object> entry) {
@@ -87,7 +103,7 @@ public final class ChatHistoryAssembler {
             if (ts == null) {
                 ts = metadataTimestamp(m); // JDBC 对齐失败 / 该行缺值 → metadata 兜底
             }
-            timed.add(new Timed(ts, toEntry(m, ts)));
+            timed.add(new Timed(ts, toEntry(m, ts, roundsByTs)));
             i++;
         }
         for (Map<String, Object> t : tools) {
@@ -104,13 +120,47 @@ public final class ChatHistoryAssembler {
     }
 
     /**
+     * 中间轮文本索引:{@code assistant_ts}(截断到微秒)→ 按 {@code round_seq} 升序的文本列表。
+     * 关联不上的行(别的迭代 / 窗口裁剪后的孤儿)自然不在任何 ASSISTANT 条目的键上,读侧忽略。
+     */
+    private static Map<Instant, List<String>> indexRoundTexts(
+            List<cn.wubo.spring.ai.loom.agent.model.ChatRoundRow> roundRows) {
+        if (roundRows == null || roundRows.isEmpty()) {
+            return Map.of();
+        }
+        Map<Instant, List<cn.wubo.spring.ai.loom.agent.model.ChatRoundRow>> byTs = new HashMap<>();
+        for (cn.wubo.spring.ai.loom.agent.model.ChatRoundRow r : roundRows) {
+            if (r == null || r.assistantTs() == null || r.content() == null) {
+                continue;
+            }
+            byTs.computeIfAbsent(r.assistantTs().truncatedTo(ChronoUnit.MICROS), k -> new ArrayList<>()).add(r);
+        }
+        Map<Instant, List<String>> out = new HashMap<>(byTs.size());
+        byTs.forEach((ts, rows) -> {
+            rows.sort(Comparator.comparingInt(cn.wubo.spring.ai.loom.agent.model.ChatRoundRow::roundSeq));
+            out.put(ts, rows.stream().map(cn.wubo.spring.ai.loom.agent.model.ChatRoundRow::content).toList());
+        });
+        return out;
+    }
+
+    /**
      * Message → wire 形态的 Map。键与原 Jackson bean 序列化一致
      * (text/messageType/metadata,MediaContent 消息带 media,AssistantMessage 带 toolCalls),
      * 外加 additive 顶层 {@code timestamp}(ISO-8601;ts 为 null 时不放该键)。
+     *
+     * <p>ASSISTANT 条目的 {@code text} 前拼上该行的中间轮文本(等值关联,无分隔符 ——
+     * 实时就是 {@code answerText += data.content} 直接拼),回放正文与实时逐字一致。
      */
-    private static Map<String, Object> toEntry(Message m, Instant ts) {
+    private static Map<String, Object> toEntry(Message m, Instant ts, Map<Instant, List<String>> roundsByTs) {
         Map<String, Object> entry = new LinkedHashMap<>();
-        entry.put("text", m.getText());
+        String text = m.getText();
+        if (m instanceof AssistantMessage && ts != null) {
+            List<String> rounds = roundsByTs.get(ts.truncatedTo(ChronoUnit.MICROS));
+            if (rounds != null && !rounds.isEmpty()) {
+                text = String.join("", rounds) + (text == null ? "" : text);
+            }
+        }
+        entry.put("text", text);
         entry.put("messageType", m.getMessageType() == null ? null : m.getMessageType().name());
         entry.put("metadata", m.getMetadata());
         if (m instanceof MediaContent mc) {

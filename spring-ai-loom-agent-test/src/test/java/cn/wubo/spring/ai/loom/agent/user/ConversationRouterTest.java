@@ -45,6 +45,8 @@ class ConversationRouterTest {
                 // query 返回 null → assembler 逐条降级消息 metadata 时间戳,不干扰本类断言)
                 mock(org.springframework.jdbc.core.JdbcTemplate.class),
                 emptyProvider(), emptyProvider(), emptyProvider(), emptyProvider(), emptyProvider(),
+                emptyProvider(),
+                // 2026-12-05:中间轮文本仓储(bean 缺席 = 不拼中间轮,输出与改造前一致)
                 emptyProvider());
     }
 
@@ -108,7 +110,7 @@ class ConversationRouterTest {
                 emptyToolCallLogRepository(),
                 mock(org.springframework.jdbc.core.JdbcTemplate.class),
                 emptyProvider(), emptyProvider(), emptyProvider(), emptyProvider(), emptyProvider(),
-                providerOf(steeringRepo));
+                providerOf(steeringRepo), emptyProvider());
     }
 
     private static MockHttpServletRequest buildServletRequest(String method, String path, String query) {

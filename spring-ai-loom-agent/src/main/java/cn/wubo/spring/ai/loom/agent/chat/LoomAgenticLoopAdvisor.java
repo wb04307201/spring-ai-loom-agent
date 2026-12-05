@@ -9,6 +9,7 @@ import org.springframework.ai.chat.client.ChatClientResponse;
 import org.springframework.ai.chat.client.advisor.ToolCallingAdvisor;
 import org.springframework.ai.chat.client.advisor.api.CallAdvisorChain;
 import org.springframework.ai.chat.client.advisor.api.StreamAdvisorChain;
+import org.springframework.ai.chat.memory.repository.jdbc.JdbcChatMemoryRepository;
 import org.springframework.ai.chat.messages.AssistantMessage;
 import org.springframework.ai.chat.messages.Message;
 import org.springframework.ai.chat.messages.UserMessage;
@@ -22,8 +23,10 @@ import org.springframework.lang.Nullable;
 import reactor.core.publisher.Flux;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -146,6 +149,17 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
   private final String steeringUsername;
 
   /**
+   * 中间轮文本仓储(2026-12-05 回放与实时同构,表 {@code loom_chat_round})。null = 未接线
+   * (子任务直连构造 / 消费方替换 advisor 不带仓储)→ 不落增量行,行为与接线前逐字节一致。
+   */
+  @Nullable
+  private final ILoomChatRoundRepository roundTextRepo;
+
+  /** 中间轮文本归属会话(逐请求由 DefaultChat 经 builder 显式传入;null 视同未接线)。 */
+  @Nullable
+  private final String roundTextConvId;
+
+  /**
    * 本 run 注入序号(Task 9 "seq = 本 run 内注入序号",从 1 单调递增)。advisor
    * 逐请求 new(DefaultChat.stream per-request builder().build())⇒ 计数器天然
    * per-run 重启;内层 drain 与续跑残留共用同一 advisor 实例 ⇒ 跨迭代持续递增不重号。
@@ -158,7 +172,7 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
                                    boolean conversationHistoryEnabled) {
     this(toolCallingManager, toolExecutionEligibilityChecker, advisorOrder, conversationHistoryEnabled,
         LOOP_DEFAULTS.getMaxContinuations(), LOOP_DEFAULTS.getRunTimeoutSeconds(),
-        null, null, null);
+        null, null, null, null, null);
   }
 
   protected LoomAgenticLoopAdvisor(ToolCallingManager toolCallingManager,
@@ -168,7 +182,7 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
                                    int maxContinuations,
                                    int runTimeoutSeconds) {
     this(toolCallingManager, toolExecutionEligibilityChecker, advisorOrder, conversationHistoryEnabled,
-        maxContinuations, runTimeoutSeconds, null, null, null);
+        maxContinuations, runTimeoutSeconds, null, null, null, null, null);
   }
 
   protected LoomAgenticLoopAdvisor(ToolCallingManager toolCallingManager,
@@ -180,12 +194,29 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
                                    @Nullable ILoomChatSteeringRepository steeringAuditRepo,
                                    @Nullable String steeringConvId,
                                    @Nullable String steeringUsername) {
+    this(toolCallingManager, toolExecutionEligibilityChecker, advisorOrder, conversationHistoryEnabled,
+        maxContinuations, runTimeoutSeconds, steeringAuditRepo, steeringConvId, steeringUsername, null, null);
+  }
+
+  protected LoomAgenticLoopAdvisor(ToolCallingManager toolCallingManager,
+                                   ToolExecutionEligibilityChecker toolExecutionEligibilityChecker,
+                                   int advisorOrder,
+                                   boolean conversationHistoryEnabled,
+                                   int maxContinuations,
+                                   int runTimeoutSeconds,
+                                   @Nullable ILoomChatSteeringRepository steeringAuditRepo,
+                                   @Nullable String steeringConvId,
+                                   @Nullable String steeringUsername,
+                                   @Nullable ILoomChatRoundRepository roundTextRepo,
+                                   @Nullable String roundTextConvId) {
     super(toolCallingManager, toolExecutionEligibilityChecker, advisorOrder, conversationHistoryEnabled);
     this.maxContinuations = maxContinuations;
     this.runTimeoutSeconds = runTimeoutSeconds;
     this.steeringAuditRepo = steeringAuditRepo;
     this.steeringConvId = steeringConvId;
     this.steeringUsername = steeringUsername;
+    this.roundTextRepo = roundTextRepo;
+    this.roundTextConvId = roundTextConvId;
   }
 
   @Override
@@ -264,22 +295,66 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
   }
 
   /**
+   * 本外层迭代已结束、尚未收口的<b>中间轮文本</b>(带 tool_calls 的模型轮在调用工具前说的
+   * 那句话;2026-12-05 回放与实时同构)。advisor 逐请求 new ⇒ 天然 per-run;
+   * {@link #finalizeIteration} 落 {@code loom_chat_round} 后清空。
+   * chat memory 每迭代只有一行 ASSISTANT = 末轮文本,中间轮文本只能旁路存。
+   */
+  private final List<String> pendingRoundTexts = new ArrayList<>();
+
+  /**
+   * 缓冲一个中间轮的文本。{@code doGetNextInstructionsForToolCall[Stream]} 每个带 tool_calls
+   * 的轮结束时被调用一次,入参是该轮<b>聚合响应</b>(非逐 chunk)。空 / 空白文本不缓冲
+   * (Qwen/DashScope 的工具轮 content 为空 ⇒ 零增量行)。
+   */
+  private void bufferRoundText(@Nullable ChatClientResponse roundResponse) {
+    String text = aggregatedAssistantText(roundResponse);
+    if (text != null && !text.isBlank()) {
+      pendingRoundTexts.add(text);
+    }
+  }
+
+  /**
    * 外层迭代结束的收口写(spec S3 + D-1 接管):
-   * ASSISTANT 逐迭代行 → reasoning 逐迭代行(drain+复位 delta 状态)→ 标记
-   * perIterationMode 让 {@link LoomMemoryAdvisor#after} 跳过聚合单写(防双写)。
+   * ASSISTANT 逐迭代行 → 中间轮文本增量行({@code loom_chat_round})→ reasoning 逐迭代行
+   * (drain+复位 delta 状态)→ 标记 perIterationMode 让 {@link LoomMemoryAdvisor#after}
+   * 跳过聚合单写(防双写)。
    * 调用点无并发(Reactor 串行),内部异常一律吞成日志 —— 收口写失败绝不允许
    * 掐断主聊天流(ChatUsageService/MemoryWriter 同策略)。
+   *
+   * <p><b>ASSISTANT 行带显式时间戳</b>({@code CONVERSATION_TS = assistantTs},微秒精度):
+   * {@code JdbcChatMemoryRepository} 写行时尊重该 metadata;增量行以同一个 {@code assistantTs}
+   * 落库,读侧按 {@code timestamp = assistant_ts} <b>等值</b>关联。不用 sequence_id
+   * (每次 add 整表删除重插、值是窗口内位置),不用"最近 ASSISTANT 行"(breach 路径 / 窗口裁剪会错挂)。
+   * 没有 ASSISTANT 行(generations 缺失)⇒ 不落增量行(无锚可挂),缓冲一并丢弃不残留。
    */
-  private static void finalizeIteration(StreamRunContext ctx, @Nullable ChatClientResponse aggregated) {
+  private void finalizeIteration(StreamRunContext ctx, @Nullable ChatClientResponse aggregated) {
     String assistantText = aggregatedAssistantText(aggregated);
+    Instant assistantTs = Instant.now().truncatedTo(ChronoUnit.MICROS);
+    List<String> roundTexts = List.copyOf(pendingRoundTexts);
+    pendingRoundTexts.clear();
+    boolean assistantWritten = false;
     try {
       // R17:generations 存在即写行(含空文本)—— legacy after() 每 generation 无条件写;
       // assistantText==null 仅对应 chatResponse/generations 缺失(legacy 写空列表 0 行)→ 跳。
       if (assistantText != null) {
-        ctx.memory().writeAssistant(new AssistantMessage(assistantText));
+        ctx.memory().writeAssistant(AssistantMessage.builder()
+            .content(assistantText)
+            .properties(Map.<String, Object>of(JdbcChatMemoryRepository.CONVERSATION_TS, assistantTs))
+            .build());
+        assistantWritten = true;
       }
     } catch (Exception ex) {
       log.warn("agentic loop 迭代 ASSISTANT 落库失败: {}", ex.getMessage());
+    }
+    if (assistantWritten && !roundTexts.isEmpty() && roundTextRepo != null && roundTextConvId != null) {
+      try {
+        roundTextRepo.saveAll(roundTextConvId, assistantTs, roundTexts);
+      } catch (Exception ex) {
+        // 增量行缺失只让回放少几句中间轮文本,绝不反噬聊天流(ToolCallHistory/usage 同策略)
+        log.warn("agentic loop 中间轮文本落库失败(回放将缺中间轮): conv={} err={}",
+            roundTextConvId, ex.getMessage());
+      }
     }
     try {
       ctx.flushReasoning();
@@ -474,6 +549,8 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
       // A1/子任务路径:纯 super
       return instructions;
     }
+    // 本轮带 tool_calls ⇒ 它是中间轮,文本 chat memory 装不下 → 缓冲,收口时落增量表
+    bufferRoundText(chatClientResponse);
     // A4:super 的 conversationHistory 以 tool_result 收尾,steering USER append 其后、
     // 下一轮模型调用之前 —— 正在执行的工具不中断(spec §5.2 注入语义)。
     return drainAndInject(ctx, instructions);
@@ -489,6 +566,8 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
     if (ctx == null) {
       return instructions;
     }
+    // 本轮带 tool_calls ⇒ 中间轮,文本缓冲待收口落增量表(2026-12-05)
+    bufferRoundText(chatClientResponse);
     return drainAndInject(ctx, instructions);
   }
 
@@ -590,6 +669,10 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
     private String steeringConvId;
     @Nullable
     private String steeringUsername;
+    @Nullable
+    private ILoomChatRoundRepository roundTextRepo;
+    @Nullable
+    private String roundTextConvId;
 
     protected Builder() {
     }
@@ -620,6 +703,17 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
       return this;
     }
 
+    /**
+     * 中间轮文本增量落库接线(2026-12-05,表 {@code loom_chat_round})。
+     * 两者任一为 null ⇒ 整组关闭(不落增量行)—— 子任务 / 替换 advisor / 未配仓储 bean 的部署
+     * 天然落此形态。
+     */
+    public Builder roundTexts(@Nullable ILoomChatRoundRepository repo, @Nullable String convId) {
+      this.roundTextRepo = repo;
+      this.roundTextConvId = convId;
+      return this;
+    }
+
     @Override
     protected Builder self() {
       return this;
@@ -640,6 +734,7 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
       copy.maxContinuations(this.maxContinuations);
       copy.runTimeoutSeconds(this.runTimeoutSeconds);
       copy.steeringAudit(this.steeringAuditRepo, this.steeringConvId, this.steeringUsername);
+      copy.roundTexts(this.roundTextRepo, this.roundTextConvId);
       return copy;
     }
 
@@ -647,7 +742,7 @@ public class LoomAgenticLoopAdvisor extends ToolCallingAdvisor {
     public LoomAgenticLoopAdvisor build() {
       return new LoomAgenticLoopAdvisor(getToolCallingManager(), getToolExecutionEligibilityChecker(),
           getAdvisorOrder(), isConversationHistoryEnabled(), maxContinuations, runTimeoutSeconds,
-          steeringAuditRepo, steeringConvId, steeringUsername);
+          steeringAuditRepo, steeringConvId, steeringUsername, roundTextRepo, roundTextConvId);
     }
   }
 }

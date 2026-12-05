@@ -617,7 +617,10 @@ public class LoomAgentConfiguration {
                           ObjectProvider<io.micrometer.observation.ObservationRegistry> observationRegistryProvider,
                           // Task 9(S4):steering 注入审计仓储 —— ObjectProvider 懒取,
                           // bean 缺席(消费方未装配)= null = 审计关闭,注入路径零副作用。
-                          ObjectProvider<cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository> steeringAuditRepositoryProvider) {
+                          ObjectProvider<cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository> steeringAuditRepositoryProvider,
+                          // 2026-12-05:中间轮文本仓储 —— ObjectProvider 懒取,bean 缺席 = null
+                          // = 不落增量行(回放退化为只显示末轮文本),注入路径零副作用。
+                          ObjectProvider<cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository> chatRoundRepositoryProvider) {
             return new DefaultChat(chatClient, mcp, embedTools, userConversation, file,
                     skillStorage, knowledge, properties, toolCallLogRepository, capabilityService,
                     chatUsageService,
@@ -626,7 +629,8 @@ public class LoomAgentConfiguration {
                     // 本就带 client registry;S1 逐请求挂载抑制它后必须显式补回,否则工具
                     // Micrometer span 静默降级 NOOP(bean 缺席时与 Spring AI 默认一致)。
                     observationRegistryProvider.getIfAvailable(() -> io.micrometer.observation.ObservationRegistry.NOOP),
-                    steeringAuditRepositoryProvider.getIfAvailable());
+                    steeringAuditRepositoryProvider.getIfAvailable(),
+                    chatRoundRepositoryProvider.getIfAvailable());
         }
 
         // ============== ：loom_tool_call_log 仓储 ==============
@@ -646,6 +650,19 @@ public class LoomAgentConfiguration {
                 org.springframework.jdbc.core.JdbcTemplate jdbcTemplate) {
             cn.wubo.spring.ai.loom.agent.tool.JdbcLoomChatSteeringRepository repo =
                     new cn.wubo.spring.ai.loom.agent.tool.JdbcLoomChatSteeringRepository(jdbcTemplate);
+            repo.ensureSchema();
+            return repo;
+        }
+
+        // ============== ：loom_chat_round 中间轮文本仓储(2026-12-05 回放与实时同构) ==============
+        // schema 主路径是 V1.0 Flyway 段;ensureSchema() 是幂等兜底(仿 steering 审计仓储),
+        // 保证绕过 Flyway / 已有实例的部署同样可写,不必清库。
+        @Bean
+        @ConditionalOnMissingBean(cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository.class)
+        public cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository defaultLoomChatRoundRepository(
+                org.springframework.jdbc.core.JdbcTemplate jdbcTemplate) {
+            cn.wubo.spring.ai.loom.agent.chat.JdbcLoomChatRoundRepository repo =
+                    new cn.wubo.spring.ai.loom.agent.chat.JdbcLoomChatRoundRepository(jdbcTemplate);
             repo.ensureSchema();
             return repo;
         }
@@ -2737,7 +2754,8 @@ public class LoomAgentConfiguration {
                 ObjectProvider<cn.wubo.spring.ai.loom.agent.schedule.ILoomScheduleTriggerRepository> loomScheduleTriggerRepository,
                 ObjectProvider<cn.wubo.spring.ai.loom.agent.schedule.ILoomScheduleExecutionRepository> loomScheduleExecutionRepository,
                 ObjectProvider<cn.wubo.spring.ai.loom.agent.subtask.ILoomSubTaskHistoryRepository> loomSubTaskHistoryRepository,
-                ObjectProvider<cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository> loomChatSteeringRepository) {
+                ObjectProvider<cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository> loomChatSteeringRepository,
+                ObjectProvider<cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository> loomChatRoundRepository) {
             RouterFunctions.Builder builder = RouterFunctions.route();
             builder.GET("spring/ai/loom/conversation", request -> ServerResponse.ok().body(userConversation.getList()));
             builder.POST("spring/ai/loom/user-conversations", request -> {
@@ -2805,14 +2823,21 @@ public class LoomAgentConfiguration {
                 var toolEntries = cn.wubo.spring.ai.loom.agent.chat.ToolCallHistory.inject(
                         conversationId, toolCallLogRepository);
                 // 子任务 chip 数据:本会话的子任务记录挂到 startSubTask(s) 条目的 subTasks 字段。
-                // 仓储 bean 缺席(消费方未装配)→ 跳过,前端回退旧行为(从 result 前缀推断)。
+                // 仓储 bean 缺席(消费方未装配)→ 跳过,前端不渲染无记录的子任务条目。
                 var subTaskHistoryRepo = loomSubTaskHistoryRepository.getIfAvailable();
                 if (subTaskHistoryRepo != null) {
                     cn.wubo.spring.ai.loom.agent.chat.SubTaskHistory.attach(toolEntries,
                             subTaskHistoryRepo.findByUsernameAndConversation(username, conversationId, 0));
                 }
+                // 中间轮文本(2026-12-05):带 tool_calls 的轮文本 chat memory 装不下,由
+                // loom_chat_round 旁路存;按 ASSISTANT 行时间戳等值拼回条目正文之前(无分隔符)。
+                // 仓储 bean 缺席 → 空列表,输出与改造前逐条一致。
+                var chatRoundRepo = loomChatRoundRepository.getIfAvailable();
+                var roundRows = chatRoundRepo == null
+                        ? java.util.List.<cn.wubo.spring.ai.loom.agent.model.ChatRoundRow>of()
+                        : chatRoundRepo.findByConversationId(conversationId);
                 return ServerResponse.ok().body(cn.wubo.spring.ai.loom.agent.chat.ChatHistoryAssembler.assemble(
-                        jdbcTemplate, conversationId, withThinking, toolEntries));
+                        jdbcTemplate, conversationId, withThinking, toolEntries, roundRows));
             });
             builder.DELETE("spring/ai/loom/conversation/{conversationId}", request -> {
                 String conversationId = request.pathVariable("conversationId");
@@ -2839,12 +2864,15 @@ public class LoomAgentConfiguration {
                         loomScheduleExecutionRepository.getIfAvailable(),
                         loomSubTaskHistoryRepository.getIfAvailable(),
                         loomChatSteeringRepository.getIfAvailable());
+                // 中间轮文本随会话删除(归属已在上方校验;本表仅按 conversation_id 定位)
+                var chatRoundRepo = loomChatRoundRepository.getIfAvailable();
+                int roundRowsDeleted = chatRoundRepo == null ? 0 : chatRoundRepo.deleteByConversation(conversationId);
                 userConversation.deleteById(conversationId);
                 log.info("会话删除清理: conv={}, user={}, subtasks={}, schedules={}, scheduleRowsDeleted={}, " +
                                 "scheduleExecRowsDeleted={}, subTaskHistoryRowsDeleted={}, subTaskDequeCleared={}, " +
-                                "steeringRowsDeleted={}",
+                                "steeringRowsDeleted={}, roundRowsDeleted={}",
                         conversationId, username, cleaned[0], cleaned[1], cleaned[2], cleaned[3], cleaned[4],
-                        cleaned[5], cleaned[6]);
+                        cleaned[5], cleaned[6], roundRowsDeleted);
                 return ServerResponse.ok().body(true);
             });
 

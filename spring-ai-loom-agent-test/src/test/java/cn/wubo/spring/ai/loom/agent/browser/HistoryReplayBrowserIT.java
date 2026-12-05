@@ -61,6 +61,9 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
     @Autowired
     private IToolCallLogRepository toolCallLogRepository;
 
+    @Autowired
+    private cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository chatRoundRepository;
+
     private static final Page.WaitForFunctionOptions WF_10S =
             new Page.WaitForFunctionOptions().setTimeout(10_000).setPollingInterval(100);
 
@@ -786,6 +789,47 @@ class HistoryReplayBrowserIT extends BrowserTestBase {
                     .contains("构建已完成")
                     .doesNotContain("mavenBuild").doesNotContain("startSubTask")
                     .doesNotContain("BUILD SUCCESS").doesNotContain("dimensions");
+
+            assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
+        }
+    }
+
+    // ==================== ⑩ 中间轮文本回放 = 实时 ====================
+
+    @Test
+    @DisplayName("⑩ 中间轮文本回放 = 实时:带工具调用的轮文本按序拼进同一段正文,逐字相等")
+    void round_texts_replay_matches_live() {
+        try (BrowserContext ctx = adminContext()) {
+            Page page = openChatReady(ctx);
+
+            // 实时:三轮 content 帧(两个工具轮各一句说明 + 末轮)→ 同一段正文
+            newConversation(page);
+            BlockingQueue<Route> q = holdStreams(page);
+            page.fill("#textarea", "跑两个工具");
+            page.click("#send-btn");
+            Route run = awaitRoute(q, page, 10_000);
+            fulfillSse(run,
+                    "{\"content\":\"我先调用 A。\"}",
+                    "{\"content\":\"再调用 B。\"}",
+                    "{\"content\":\"完成。\"}");
+            waitIdle(page);
+            String live = (String) page.evaluate(
+                    "() => document.querySelector('#mainContent .chat-item-left .bubble .bot-content').innerText");
+
+            // 回放:chat memory 只有末轮文本 + loom_chat_round 两条中间轮(同一 ASSISTANT 行时间戳)
+            String conv = newConv();
+            Instant t = T0.plusSeconds(5);
+            seedMemory(conv, "USER", "跑两个工具", T0, 1);
+            seedMemory(conv, "ASSISTANT", "完成。", t, 2);
+            chatRoundRepository.saveAll(conv, t, List.of("我先调用 A。", "再调用 B。"));
+            replay(page, conv, "完成。");
+            String replayed = (String) page.evaluate(
+                    "() => document.querySelector('#mainContent .chat-item-left .bubble .bot-content').innerText");
+
+            assertThat(live).isEqualTo("我先调用 A。再调用 B。完成。");
+            assertThat(replayed)
+                    .as("回放正文与实时逐字相等(中间轮文本不再丢)")
+                    .isEqualTo(live);
 
             assertThat(consoleErrorsOf(page)).as("全程无 JS console error").isEmpty();
         }

@@ -69,6 +69,13 @@ public class DefaultChat implements IChat {
   * null(旧直连构造 / 未装配 bean)= 审计关闭,注入路径零副作用。
   */
  private final cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository steeringAuditRepository;
+ /**
+  * 中间轮文本仓储(2026-12-05 回放与实时同构,表 loom_chat_round)。逐请求经
+  * {@code LoomAgenticLoopAdvisor.builder().roundTexts(repo, conversationId)} 传入 ——
+  * 带 tool_calls 的模型轮文本 chat memory 装不下,旁路存这张表,回放拼回 ASSISTANT 正文之前。
+  * null(旧直连构造 / 未装配 bean)= 不落增量行,回放退化为只显示末轮文本。
+  */
+ private final cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository chatRoundRepository;
 
  public DefaultChat(ChatClient chatClient, IMcp mcp, List<IEmbedTool> embedTools,
                     IUserConversation userConversation, IFile file,
@@ -103,6 +110,21 @@ public class DefaultChat implements IChat {
                     cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService,
                     io.micrometer.observation.ObservationRegistry observationRegistry,
                     cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository steeringAuditRepository) {
+  this(chatClient, mcp, embedTools, userConversation, file, skillStorage, knowledge, properties,
+          toolCallLogRepository, capabilityService, chatUsageService, observationRegistry,
+          steeringAuditRepository, null);
+ }
+
+ public DefaultChat(ChatClient chatClient, IMcp mcp, List<IEmbedTool> embedTools,
+                    IUserConversation userConversation, IFile file,
+                    ISkillStorage skillStorage, IKnowledge knowledge,
+                    LoomAgentProperties properties,
+                    cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository,
+                    CapabilityService capabilityService,
+                    cn.wubo.spring.ai.loom.agent.token.ChatUsageService chatUsageService,
+                    io.micrometer.observation.ObservationRegistry observationRegistry,
+                    cn.wubo.spring.ai.loom.agent.tool.ILoomChatSteeringRepository steeringAuditRepository,
+                    cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository chatRoundRepository) {
   this.chatClient = chatClient;
   this.mcp = mcp;
   this.embedTools = embedTools;
@@ -117,6 +139,7 @@ public class DefaultChat implements IChat {
   this.observationRegistry = observationRegistry != null
           ? observationRegistry : io.micrometer.observation.ObservationRegistry.NOOP;
   this.steeringAuditRepository = steeringAuditRepository;
+  this.chatRoundRepository = chatRoundRepository;
  }
 
  private final cn.wubo.spring.ai.loom.agent.tool.IToolCallLogRepository toolCallLogRepository;
@@ -294,6 +317,9 @@ public class DefaultChat implements IChat {
       // (advisor 本身 per-request,seq 计数器随实例 per-run 重启)。仓储缺省
       // null(旧直连构造/未装配)= 审计关闭,注入行为与 S4 前逐字节一致。
       .steeringAudit(steeringAuditRepository, conversationId, username)
+      // 2026-12-05:中间轮文本增量落库 —— 带 tool_calls 的轮文本 chat memory 装不下,
+      // 与该迭代 ASSISTANT 行同一时间戳落 loom_chat_round,回放拼回正文。仓储缺省 null = 不落。
+      .roundTexts(chatRoundRepository, conversationId)
       .build());
   // StreamRunContext 经 SSE lambda → request attribute → advisor context 传递(Task 6 接线:
   // SseController 在调 chat.stream() 前 request.setAttribute(CONTEXT_KEY, ctx);

@@ -60,6 +60,9 @@ class HistoryInterleaveTest {
     @Autowired
     private IToolCallLogRepository toolCallLogRepository;
 
+    @Autowired
+    private cn.wubo.spring.ai.loom.agent.chat.ILoomChatRoundRepository chatRoundRepository;
+
     private static final String USER = "wb04307201";
     private static final String PASS = "123456";
 
@@ -300,5 +303,30 @@ class HistoryInterleaveTest {
                 .as("interleave 包装后 metadata.thinking 仍在（attachThinking 兼容）")
                 .containsEntry("thinking", "深思熟虑");
         assertThat(String.valueOf(assistant.get("timestamp"))).isEqualTo(T0.plusSeconds(10).toString());
+    }
+
+    // ==================== 用例 6（中间轮文本接线，2026-12-05） ====================
+
+    @Test
+    @DisplayName("中间轮文本(loom_chat_round)按 ASSISTANT 行时间戳拼进该条目正文之前,无分隔符;别的迭代不受影响")
+    void round_texts_merged_into_assistant_entry() {
+        String conv = newConv();
+        Instant t = T0.plusSeconds(5);
+        seedMemory(conv, "USER", "任务", T0, 1);
+        seedMemory(conv, "ASSISTANT", "完成。", t, 2);
+        chatRoundRepository.saveAll(conv, t, List.of("我先调用 A。", "再调用 B。"));
+        seedMemory(conv, "USER", "追问", T0.plusSeconds(10), 3);
+        seedMemory(conv, "ASSISTANT", "答完。", T0.plusSeconds(15), 4);
+
+        List<Map<String, Object>> body = getConversation(conv);
+
+        assertThat(body).extracting(e -> e.get("messageType") + ":" + e.get("text"))
+                .containsExactly("USER:任务",
+                        "ASSISTANT:我先调用 A。再调用 B。完成。",
+                        "USER:追问",
+                        "ASSISTANT:答完。");
+        assertThat(String.valueOf(body.get(1).get("timestamp")))
+                .as("条目时间戳仍是 ASSISTANT 行时间戳(等值关联的锚)")
+                .isEqualTo(t.toString());
     }
 }
