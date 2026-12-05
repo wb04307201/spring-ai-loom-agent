@@ -162,8 +162,10 @@ public class DefaultSubTaskExecutor implements ISubTaskExecutor {
                               String subTaskId, String status,
                               long startedAt, long endedAt, String errorMessage) {
         if (sseEmitterRegistry == null || req == null) return;
+        // 2026-12-05:prompt 原样发出(曾截到前 80 字)。回放 chip 的数据来自
+        // loom_subtask_history(完整 prompt),截断会让同一子任务实时/回放描述不一致;
+        // chip 行本身有 CSS 省略号,详情面板「任务描述」显示全文。
         String prompt = req.prompt() == null ? "" : req.prompt();
-        if (prompt.length() > 80) prompt = prompt.substring(0, 80) + "…";
         cn.wubo.spring.ai.loom.agent.model.SubTaskEvent ev =
                 new cn.wubo.spring.ai.loom.agent.model.SubTaskEvent(
                         subTaskId, status, prompt, startedAt, endedAt - startedAt, errorMessage);
